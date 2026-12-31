@@ -132,12 +132,18 @@ class _ShardCache:
         self._hdrs: dict[int, tuple[dict, int]] = {}
         self.signs: dict[str, np.ndarray] = {}
         self.tensors_meta = manifest["tensors"]
-        # Precompute last shard index that reads each shard's signs
-        self._sign_last_use: dict[str, int] = {}
-        for _, rec in self.tensors_meta.items():
-            si = rec.get("sign_in")
-            if si:
-                self._sign_last_use[si] = max(self._sign_last_use.get(si, -1), int(rec["shard"]))
+        self.remaining: dict[int, int] = {}
+
+    def add_consumer(self, shard_idx: int) -> None:
+        self.remaining[shard_idx] = self.remaining.get(shard_idx, 0) + 1
+
+    def mark_consumed(self, shard_idx: int) -> None:
+        if shard_idx not in self.remaining:
+            return
+        self.remaining[shard_idx] -= 1
+        if self.remaining[shard_idx] <= 0:
+            self.remaining.pop(shard_idx, None)
+            self.release_shard(shard_idx)
 
     def shard_path(self, idx: int) -> pathlib.Path:
         return self.dir / self.shards[idx]["file"]
@@ -344,7 +350,100 @@ def convert_fitq_deepseek41(a, Job, source_record) -> None:
             if rec["kind"] == "signs":
                 cache.open_shard(int(rec["shard"]))
 
-        # 2. experts + experts.layout v8
+        # Count non-sign, non-MTP tensors per shard so --stream-shards deletes each shard only after its last read.
+        for _, rec in gguf_items.values():
+            cache.add_consumer(int(rec["shard"]))
+        for pair in engram_gate.values():
+            cache.add_consumer(int(pair["engram.q_weight"][1]["shard"]))
+            cache.add_consumer(int(pair["engram.k_weight"][1]["shard"]))
+        for pair in experts_map.values():
+            cache.add_consumer(int(pair["gate_up"]["shard"]))
+            cache.add_consumer(int(pair["down"]["shard"]))
+        for _, rec in vision_items.values():
+            cache.add_consumer(int(rec["shard"]))
+        for _, rec in engram_map.values():
+            cache.add_consumer(int(rec["shard"]))
+
+        total_engram_rows = sum(int(engram_map[l][1]["shape"][0]) for l in engram_layers)
+        engram_tid = engram_code.row_type_id
+        engram_row_b = 2 + 4 * engram_code.W
+        engram_bytes = total_engram_rows * engram_row_b
+        et = TensorInfo(ENGRAM_TENSOR, [256, total_engram_rows], engram_tid, _type_name_of_id(engram_tid), 0)
+
+        # 2. gguf tensors (shards 00..02) — written & validated before any expert/engram shard is touched.
+        def spool_bytes(key: str, data: bytes, tid: int, shape_gguf: list[int]):
+            sp = spool / f"{len(spooled):05d}"
+            sp.write_bytes(data)
+            spooled[key] = (str(sp), len(data), tid, shape_gguf)
+
+        gguf_consumed: list[int] = []
+        for gname, (tname, rec) in sorted(gguf_items.items()):
+            kind = rec["kind"]
+            sh = int(rec["shard"])
+            if kind == "int8row":
+                u8 = cache.read_part(sh, rec["parts"]["u8"], "U8")
+                sc = cache.read_part(sh, rec["parts"]["scale"], "F16")
+                spool_bytes(gname, FQ.pack_int8row(u8, sc), FQ.FITQ_INT8ROW, [int(u8.shape[1]), int(u8.shape[0])])
+            elif kind == "exact":
+                arr = cache.read_part(sh, rec["parts"]["data"])
+                dst_ty, _ = _form_for_exact_key(gname, arch)
+                shape_gguf = [int(x) for x in reversed(rec["shape"])]
+                if dst_ty == "F32":
+                    f32 = _exact_to_f32(arr, rec["dtype"])
+                    if not np.isfinite(f32).all():
+                        raise FQ.FitqError(f"{tname}: non-finite value")
+                    spool_bytes(gname, f32.tobytes(), 0, shape_gguf)
+                else:
+                    bf = _exact_to_bf16_u16(arr, rec["dtype"])
+                    spool_bytes(gname, bf.tobytes(), 30, shape_gguf)
+            elif kind in ("packed", "plain8"):
+                if _must_be_bf16_key(gname, arch):
+                    bf = _decode_to_bf16_from_rec(cache, rec, tname)
+                    spool_bytes(gname, bf.tobytes(), 30, [int(bf.shape[1]), int(bf.shape[0])])
+                else:
+                    groups = o_groups if gname.endswith(".attn_output_a.weight") else 1
+                    blob, tid, shape_gguf = _pack_dense_from_rec(cache, rec, tname, groups=groups)
+                    spool_bytes(gname, blob, tid, shape_gguf)
+            else:
+                raise FQ.FitqError(f"{tname}: unexpected kind {kind!r}")
+            gguf_consumed.append(sh)
+
+        for l, pair in sorted(engram_gate.items()):
+            qn, qr = pair["engram.q_weight"]
+            kn, kr = pair["engram.k_weight"]
+            q_sh, k_sh = int(qr["shard"]), int(kr["shard"])
+            q = _exact_to_f32(cache.read_part(q_sh, qr["parts"]["data"]), qr["dtype"])
+            k = _exact_to_f32(cache.read_part(k_sh, kr["parts"]["data"]), kr["dtype"])
+            prod = (q * k).astype("<f4")
+            spool_bytes(f"blk.{l}.engram_gate.weight", prod.tobytes(), 0, [int(x) for x in reversed(prod.shape)])
+            gguf_consumed.extend((q_sh, k_sh))
+
+        order = sorted(spooled)
+        info = {n: TensorInfo(n, spooled[n][3], spooled[n][2], _type_name_of_id(spooled[n][2]), 0) for n in order}
+        arch.check(kv, {et.name: et})
+        arch.check_tensors(info)
+        offs = w.add_parts("gguf", [(spooled[k][0], 0, spooled[k][1]) for k in order], TENSOR_ALIGN)
+        tens = {
+            k: {
+                "type": _type_name_of_id(spooled[k][2]),
+                "type_id": spooled[k][2],
+                "shape": spooled[k][3],
+                "bytes": spooled[k][1],
+                "offset": o,
+            }
+            for k, o in zip(order, offs)
+        }
+        tens[ENGRAM_TENSOR] = {
+            "type": et.type_name, "type_id": engram_tid, "shape": et.shape,
+            "bytes": engram_bytes, "offset": 0, "section": "engram",
+        }
+        for sp_path, _, _, _ in spooled.values():
+            pathlib.Path(sp_path).unlink(missing_ok=True)
+        for sh in gguf_consumed:
+            cache.mark_consumed(sh)
+        print(f"  FITQ2 dense gguf written ({len(order)} tensors)", flush=True)
+
+        # 3. experts + experts.layout v8 (shards 03..43)
         layout_lines = []
         expert_off = 0
         elines = []
@@ -375,6 +474,8 @@ def convert_fitq_deepseek41(a, Job, source_record) -> None:
                     blob = FQ.pack_expert_blob(
                         gu_om, dn_om, gu_sr, dn_sr, gu_sin, gu_sout, dn_sin, dn_sout,
                         float(gu_r["unit"]), float(dn_r["unit"]), n_embd, n_ff, f"L{l}.E{e}")
+                    cache.mark_consumed(gu_sh)
+                    cache.mark_consumed(dn_sh)
                     blen = len(blob)
                     if blen > max_b:
                         max_b = blen
@@ -389,102 +490,7 @@ def convert_fitq_deepseek41(a, Job, source_record) -> None:
                       f"(n_expert {n_expert}, total {expert_off})\n")
         job.bytes("experts.layout", (layout_hdr + "".join(layout_lines) + "".join(elines)).encode("utf-8"))
 
-        # 3. engram (packedrow)
-        total_engram_rows = 0
-
-        def engram_chunks():
-            nonlocal total_engram_rows
-            for l in engram_layers:
-                tn, rec = engram_map[l]
-                sh = int(rec["shard"])
-                rows = int(rec["shape"][0])
-                p = cache.shard_path(sh)
-                hdr, base = cache.open_shard(sh)
-                s_info = hdr[rec["parts"]["streams"]]
-                sc_info = hdr[rec["parts"]["scale"]]
-                s_base = base + s_info["data_offsets"][0]
-                sc_base = base + sc_info["data_offsets"][0]
-                for r0 in range(0, rows, ENGRAM_CHUNK_ROWS):
-                    cnt = min(ENGRAM_CHUNK_ROWS, rows - r0)
-                    st = np.fromfile(p, dtype="<u4", count=cnt * engram_code.W,
-                                     offset=s_base + r0 * engram_code.W * 4).reshape(cnt, engram_code.W)
-                    sc = np.fromfile(p, dtype="<u2", count=cnt, offset=sc_base + r0 * 2)
-                    yield FQ.pack_packedrow(st, sc, engram_code)
-                total_engram_rows += rows
-                print(f"  layer {l} FITQ2 Engram table written ({rows} rows)", flush=True)
-
-        job.chunks("engram", engram_chunks())
-
-        # 4. gguf tensors
-        def spool_bytes(key: str, data: bytes, tid: int, shape_gguf: list[int]):
-            sp = spool / f"{len(spooled):05d}"
-            sp.write_bytes(data)
-            spooled[key] = (str(sp), len(data), tid, shape_gguf)
-
-        for gname, (tname, rec) in sorted(gguf_items.items()):
-            kind = rec["kind"]
-            sh = int(rec["shard"])
-            if kind == "int8row":
-                u8 = cache.read_part(sh, rec["parts"]["u8"], "U8")
-                sc = cache.read_part(sh, rec["parts"]["scale"], "F16")
-                spool_bytes(gname, FQ.pack_int8row(u8, sc), FQ.FITQ_INT8ROW, [int(u8.shape[1]), int(u8.shape[0])])
-            elif kind == "exact":
-                arr = cache.read_part(sh, rec["parts"]["data"])
-                dst_ty, _ = _form_for_exact_key(gname, arch)
-                shape_gguf = [int(x) for x in reversed(rec["shape"])]
-                if dst_ty == "F32":
-                    f32 = _exact_to_f32(arr, rec["dtype"])
-                    if not np.isfinite(f32).all():
-                        raise FQ.FitqError(f"{tname}: non-finite value")
-                    spool_bytes(gname, f32.tobytes(), 0, shape_gguf)
-                else:
-                    bf = _exact_to_bf16_u16(arr, rec["dtype"])
-                    spool_bytes(gname, bf.tobytes(), 30, shape_gguf)
-            elif kind in ("packed", "plain8"):
-                if _must_be_bf16_key(gname, arch):
-                    bf = _decode_to_bf16_from_rec(cache, rec, tname)
-                    spool_bytes(gname, bf.tobytes(), 30, [int(bf.shape[1]), int(bf.shape[0])])
-                else:
-                    groups = o_groups if gname.endswith(".attn_output_a.weight") else 1
-                    blob, tid, shape_gguf = _pack_dense_from_rec(cache, rec, tname, groups=groups)
-                    spool_bytes(gname, blob, tid, shape_gguf)
-            else:
-                raise FQ.FitqError(f"{tname}: unexpected kind {kind!r}")
-
-        for l, pair in sorted(engram_gate.items()):
-            qn, qr = pair["engram.q_weight"]
-            kn, kr = pair["engram.k_weight"]
-            q = _exact_to_f32(cache.read_part(int(qr["shard"]), qr["parts"]["data"]), qr["dtype"])
-            k = _exact_to_f32(cache.read_part(int(kr["shard"]), kr["parts"]["data"]), kr["dtype"])
-            prod = (q * k).astype("<f4")
-            spool_bytes(f"blk.{l}.engram_gate.weight", prod.tobytes(), 0, [int(x) for x in reversed(prod.shape)])
-
-        order = sorted(spooled)
-        offs = w.add_parts("gguf", [(spooled[k][0], 0, spooled[k][1]) for k in order], TENSOR_ALIGN)
-        tens = {
-            k: {
-                "type": _type_name_of_id(spooled[k][2]),
-                "type_id": spooled[k][2],
-                "shape": spooled[k][3],
-                "bytes": spooled[k][1],
-                "offset": o,
-            }
-            for k, o in zip(order, offs)
-        }
-
-        engram_tid = engram_code.row_type_id
-        engram_row_b = 2 + 4 * engram_code.W
-        engram_bytes = total_engram_rows * engram_row_b
-        et = TensorInfo(ENGRAM_TENSOR, [256, total_engram_rows], engram_tid, _type_name_of_id(engram_tid), 0)
-        info = {n: TensorInfo(n, t["shape"], t["type_id"], t["type"], 0) for n, t in tens.items()}
-        arch.check(kv, {et.name: et})
-        arch.check_tensors(info)
-        tens[ENGRAM_TENSOR] = {
-            "type": et.type_name, "type_id": engram_tid, "shape": et.shape,
-            "bytes": engram_bytes, "offset": 0, "section": "engram",
-        }
-
-        # 5. vision/mmproj (reconstructed FP64 -> BF16)
+        # 4. vision/mmproj (shard 44, reconstructed FP64 -> BF16)
         sizes = {e[0]: e[2] for e in w.entries}
         vision_meta = None
         if vision_items:
@@ -494,13 +500,14 @@ def convert_fitq_deepseek41(a, Job, source_record) -> None:
                 vision_spooled[vkey] = (str(vp), len(raw), ty, ne)
 
             for vname, (_, rec) in sorted(vision_items.items()):
+                sh = int(rec["shard"])
                 if vname in R.VISION:
                     vkey = R.VISION[vname]
                     if vname.endswith(".weight") and len(rec["shape"]) == 2:
                         bf = _decode_to_bf16_from_rec(cache, rec, vname)
                         _save_vis(vkey, bf.tobytes(), "BF16", [int(bf.shape[1]), int(bf.shape[0])])
                     else:
-                        arr = _exact_to_f32(cache.read_part(int(rec["shard"]), rec["parts"]["data"]), rec["dtype"])
+                        arr = _exact_to_f32(cache.read_part(sh, rec["parts"]["data"]), rec["dtype"])
                         _save_vis(vkey, arr.tobytes(), "F32", [int(x) for x in reversed(arr.shape)])
                 elif vname.startswith("vision.blocks."):
                     m = re.match(r"^vision\.blocks\.(\d+)\.(.+)$", vname)
@@ -518,8 +525,9 @@ def convert_fitq_deepseek41(a, Job, source_record) -> None:
                             bf = _decode_to_bf16_from_rec(cache, rec, vname)
                             _save_vis(vkey, bf.tobytes(), "BF16", [int(bf.shape[1]), int(bf.shape[0])])
                         else:
-                            arr = _exact_to_f32(cache.read_part(int(rec["shard"]), rec["parts"]["data"]), rec["dtype"])
+                            arr = _exact_to_f32(cache.read_part(sh, rec["parts"]["data"]), rec["dtype"])
                             _save_vis(vkey, arr.tobytes(), "F32", [int(x) for x in reversed(arr.shape)])
+                cache.mark_consumed(sh)
             gv = GGUFWriter()
             for k, (t, val) in R.mmproj_kv(cfg, name).items():
                 gv.add(k, val, t)
@@ -527,8 +535,34 @@ def convert_fitq_deepseek41(a, Job, source_record) -> None:
                 vp, _, ty, ne = vision_spooled[vkey]
                 gv.add_file(vkey, ne, ty, vp)
             job.chunks("vision/mmproj", gv.chunks())
+            for vp, _, _, _ in vision_spooled.values():
+                pathlib.Path(vp).unlink(missing_ok=True)
             sizes = {e[0]: e[2] for e in w.entries}
             vision_meta = {"mmproj": "vision/mmproj", "mmproj_bytes": sizes["vision/mmproj"], "extra": []}
+            print(f"  FITQ2 vision/mmproj written ({len(vision_spooled)} tensors)", flush=True)
+
+        # 5. engram (shards 45..46, packedrow) — shard 45 deleted before shard 46 is read.
+        def engram_chunks():
+            for l in engram_layers:
+                _, rec = engram_map[l]
+                sh = int(rec["shard"])
+                rows = int(rec["shape"][0])
+                p = cache.shard_path(sh)
+                hdr, base = cache.open_shard(sh)
+                s_info = hdr[rec["parts"]["streams"]]
+                sc_info = hdr[rec["parts"]["scale"]]
+                s_base = base + s_info["data_offsets"][0]
+                sc_base = base + sc_info["data_offsets"][0]
+                for r0 in range(0, rows, ENGRAM_CHUNK_ROWS):
+                    cnt = min(ENGRAM_CHUNK_ROWS, rows - r0)
+                    st = np.fromfile(p, dtype="<u4", count=cnt * engram_code.W,
+                                     offset=s_base + r0 * engram_code.W * 4).reshape(cnt, engram_code.W)
+                    sc = np.fromfile(p, dtype="<u2", count=cnt, offset=sc_base + r0 * 2)
+                    yield FQ.pack_packedrow(st, sc, engram_code)
+                cache.mark_consumed(sh)
+                print(f"  layer {l} FITQ2 Engram table written ({rows} rows)", flush=True)
+
+        job.chunks("engram", engram_chunks())
 
         extra = arch.meta_extra(kv, info, {et.name: et})
         extra["engram"]["fitq_unit"] = engram_unit

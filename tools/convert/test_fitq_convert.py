@@ -141,3 +141,30 @@ def test_cross_check_fitq_vectors_v2():
     m = FQ.load_manifest_v2(vec_dir / "single", allow_partial=True, allow_trim=True)
     assert m["version"] == 2
     assert m["format"] == "FITQ"
+
+
+def test_shard_cache_stream_delete(tmp_path: pathlib.Path):
+    import fitq_deepseek41 as FD
+
+    s0 = tmp_path / "model-00000.safetensors"
+    s1 = tmp_path / "model-00001.safetensors"
+    s_mtp = tmp_path / "model-mtp.safetensors"
+    for p in (s0, s1, s_mtp):
+        p.write_bytes(b"data")
+    manifest = {
+        "meta": {"shards": [{"file": s0.name}, {"file": s1.name}, {"file": s_mtp.name}]},
+        "tensors": {},
+    }
+    cache = FD._ShardCache(tmp_path, manifest, stream=True)
+    cache.add_consumer(0)
+    cache.add_consumer(0)
+    cache.add_consumer(1)
+    # s_mtp has no consumer added, so it must remain intact.
+    cache.mark_consumed(0)
+    assert s0.exists()
+    cache.mark_consumed(0)
+    assert not s0.exists()
+    assert s1.exists() and s_mtp.exists()
+    cache.mark_consumed(1)
+    assert not s1.exists()
+    assert s_mtp.exists()
