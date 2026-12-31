@@ -295,6 +295,7 @@ size_t native_expert_scratch_bytes(int64_t cap, int64_t n_ff) {
 }
 
 size_t native_expert_scratch_bytes(const NativeExpertLayout& L, int64_t cap) {
+    if (cpu::fitq_supported(L.gu_type)) return fitq_expert_scratch_bytes(cap, L.n_embd, L.n_ff);
     if (exl3_family(L.gu_type)) return exl3_expert_scratch_bytes(cap, L.n_embd, L.n_ff);
     return native_expert_scratch_bytes(cap, L.n_ff);
 }
@@ -640,6 +641,17 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
                            int64_t grid_groups) {
+    if (cpu::fitq_supported(L.gu_type)) {   // x_q8_1 holds the tokens' float rows
+        if (L.gelu || L.relu2_cap > 0.0f) {
+            basalt::log::error("basalt", "native_expert_grouped: FITQ2 type %d has no GELU gate or gateless form",
+                               L.gu_type);
+            std::exit(1);
+        }
+        fitq_expert_grouped(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries,
+                            (const float*) x_q8_1, scratch, out, stream, grid_groups, L.swiglu_limit,
+                            L.gate_softcap, L.up_softcap);
+        return;
+    }
     if (exl3_family(L.gu_type)) {   // x_q8_1 holds the tokens' float rows (native_expert_act_rows)
         if (L.gelu || L.gate_softcap > 0.0f || L.up_softcap > 0.0f || L.relu2_cap > 0.0f) {
             basalt::log::error("basalt", "native_expert_grouped: EXL3 type %d has no GELU gate, softcap or gateless form",
@@ -686,7 +698,7 @@ void iq_files::load_experts() { cuda_launch::load_module<swiglu_q8_1_entries_pdl
 void native_expert_load() { iq_files::load_modules(); }
 
 const float* native_expert_hidden(const NativeExpertLayout& L, void* scratch, int64_t cap_entries, void* stream) {
-    if (exl3_family(L.gu_type) || L.gelu || L.gate_softcap > 0.0f || L.up_softcap > 0.0f || L.swiglu_limit > 0.0f || L.relu2_cap > 0.0f)
+    if (cpu::fitq_supported(L.gu_type) || exl3_family(L.gu_type) || L.gelu || L.gate_softcap > 0.0f || L.up_softcap > 0.0f || L.swiglu_limit > 0.0f || L.relu2_cap > 0.0f)
         return nullptr;
     iq_files::load_modules();
     const long long n = (long long) cap_entries * L.n_ff;
@@ -703,6 +715,11 @@ void native_expert_grouped_clamped(const NativeExpertLayout& L, float swiglu_lim
                                    const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
                                    const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const void* x_q8_1,
                                    void* scratch, float* out, void* stream, int64_t grid_groups) {
+    if (cpu::fitq_supported(L.gu_type)) {
+        fitq_expert_grouped(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries,
+                            (const float*) x_q8_1, scratch, out, stream, grid_groups, swiglu_limit);
+        return;
+    }
     if (exl3_family(L.gu_type)) {
         exl3_expert_grouped(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries,
                             (const float*) x_q8_1, scratch, out, stream, grid_groups, swiglu_limit);
