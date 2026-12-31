@@ -121,6 +121,11 @@ const CodeTab& code_tab(int idx) {
 
 BASALT_FORCEINLINE __m256i load_win8(const uint32_t* w, int wc, int g, int base) noexcept {
     if (g == 0) {
+        if (wc >= 8) {
+            const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w));
+            const __m256i sh = _mm256_permutevar8x32_epi32(v, _mm256_setr_epi32(0, 0, 1, 2, 3, 4, 5, 6));
+            return _mm256_blend_epi32(sh, _mm256_set1_epi32((int) w[wc - 1]), 0x01);
+        }
         alignas(32) uint32_t w8[8] = {w[wc - 1]};
         const int n = std::min(7, wc - 1);
         std::memcpy(w8 + 1, w, (size_t) n * 4u);
@@ -133,15 +138,9 @@ BASALT_FORCEINLINE __m256i q2_bytes(__m256i x, __m256i k0F) noexcept {
     return _mm256_add_epi8(_mm256_and_si256(x, k0F), _mm256_and_si256(_mm256_srli_epi32(x, 4), k0F));
 }
 
-template<int Mode, int FBits, int L>
-BASALT_FORCEINLINE __m256i decode_v4_group(const uint32_t* w, int wc, int g, int base, __m256i hi_i, __m256i lo_i,
-                                           __m256i shl, __m256i shr, __m256i k0, __m256i k1) noexcept {
+template<int Mode, int FBits>
+BASALT_FORCEINLINE __m256i pack_v4_state(const uint32_t* w, int wc, int g, __m256i st, __m256i k0, __m256i k1) noexcept {
     const __m256i k0F = _mm256_set1_epi32(0x0F0F0F0Fu);
-    const __m256i v8 = load_win8(w, wc, g, base);
-    const __m256i hi = _mm256_permutevar8x32_epi32(v8, hi_i);
-    const __m256i lo = _mm256_permutevar8x32_epi32(v8, lo_i);
-    __m256i st = _mm256_or_si256(_mm256_sllv_epi32(hi, shl), _mm256_srlv_epi32(lo, shr));
-    if constexpr (L == 24) st = _mm256_srli_epi32(st, 8);
     const __m256i A = _mm256_mullo_epi32(st, k0);
     __m256i cw;
     if constexpr (Mode == kFitqModeQ2) {
@@ -189,6 +188,42 @@ BASALT_FORCEINLINE __m256i decode_v4_group(const uint32_t* w, int wc, int g, int
         const __m256i cw3 = _mm256_add_epi8(cw, _mm256_add_epi8(cw, cw));
         return _mm256_xor_si256(_mm256_add_epi8(cw3, _mm256_slli_epi32(fw, 2)), _mm256_set1_epi8((char) 0x80u));
     }
+}
+
+// Byte-aligned vpshufb state extraction for V=4, kS_c=8, L=32 (wc=16: fq2, fq3, fq4, fq5, fq6).
+template<int Mode, int FBits>
+BASALT_FORCEINLINE __m256i decode_v4_group_byte8(const uint32_t* w, int g, __m256i k0, __m256i k1) noexcept {
+    __m128i w4;
+    __m256i shuf;
+    if (g == 0) {
+        w4 = _mm_set_epi32(0, (int) w[1], (int) w[0], (int) w[15]);
+        shuf = _mm256_setr_epi8(
+            7, 0, 1, 2, 6, 7, 0, 1, 5, 6, 7, 0, 4, 5, 6, 7,
+            11, 4, 5, 6, 10, 11, 4, 5, 9, 10, 11, 4, 8, 9, 10, 11);
+    } else if (g < 7) {
+        w4 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w + 2 * g - 1));
+        shuf = _mm256_setr_epi8(
+            7, 0, 1, 2, 6, 7, 0, 1, 5, 6, 7, 0, 4, 5, 6, 7,
+            11, 4, 5, 6, 10, 11, 4, 5, 9, 10, 11, 4, 8, 9, 10, 11);
+    } else {
+        w4 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w + 12));
+        shuf = _mm256_setr_epi8(
+            11, 4, 5, 6, 10, 11, 4, 5, 9, 10, 11, 4, 8, 9, 10, 11,
+            15, 8, 9, 10, 14, 15, 8, 9, 13, 14, 15, 8, 12, 13, 14, 15);
+    }
+    const __m256i st = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(w4), shuf);
+    return pack_v4_state<Mode, FBits>(w, 16, g, st, k0, k1);
+}
+
+template<int Mode, int FBits, int L>
+BASALT_FORCEINLINE __m256i decode_v4_group(const uint32_t* w, int wc, int g, int base, __m256i hi_i, __m256i lo_i,
+                                           __m256i shl, __m256i shr, __m256i k0, __m256i k1) noexcept {
+    const __m256i v8 = load_win8(w, wc, g, base);
+    const __m256i hi = _mm256_permutevar8x32_epi32(v8, hi_i);
+    const __m256i lo = _mm256_permutevar8x32_epi32(v8, lo_i);
+    __m256i st = _mm256_or_si256(_mm256_sllv_epi32(hi, shl), _mm256_srlv_epi32(lo, shr));
+    if constexpr (L == 24) st = _mm256_srli_epi32(st, 8);
+    return pack_v4_state<Mode, FBits>(w, wc, g, st, k0, k1);
 }
 
 template<int Mode>
@@ -286,12 +321,9 @@ BASALT_FORCEINLINE void run_rows_nt(int W, const uint32_t* w, const float* s_row
         for (int b = 0; b < n_blocks; ++b) {
             const uint32_t* bp = wb + (size_t) b * blk_w;
             prefetch_next(wb, bp, b, n_blocks, band, band_end, band_w, blk_w);
-            __m256i av[NT][8];
             const int b_off = b * kFitqHad;
-            for (int t = 0; t < NT; ++t)
-                for (int tk = 0; tk < 8; ++tk)
-                    av[t][tk] = _mm256_broadcastsi128_si256(
-                        _mm_loadu_si128(reinterpret_cast<const __m128i*>(a[t]->a + b_off + tk * 16)));
+            const int8_t* ap[NT];
+            for (int t = 0; t < NT; ++t) ap[t] = a[t]->a + b_off;
             __m256i blk[NT][8];
             for (int g = 0; g < 8; ++g) {
                 const GroupTab& gt = tab.g[g];
@@ -302,15 +334,29 @@ BASALT_FORCEINLINE void run_rows_nt(int W, const uint32_t* w, const float* s_row
                 __m256i sum[NT];
                 for (int t = 0; t < NT; ++t) sum[t] = _mm256_setzero_si256();
                 const uint32_t* tp = bp;
-                for (int tk = 0; tk < 8; ++tk, tp += W) {
-                    const __m256i qv = decode(tp, tab.wc, g, gt, hi_i, lo_i, shl, shr, k0, k1);
-                    if constexpr (!XorS8) {
-                        for (int t = 0; t < NT; ++t)
-                            sum[t] = _mm256_add_epi32(sum[t], _mm256_madd_epi16(_mm256_maddubs_epi16(qv, av[t][tk]), kOnes));
-                    } else {
+                if constexpr (!XorS8) {
+                    // For unsigned codes 0..11, max weight <= 57 and |a| <= 127 so 2 * (2 * 57 * 127) = 28,956 < 32,767.
+                    for (int tk = 0; tk < 8; tk += 2, tp += 2 * W) {
+                        const __m256i qv0 = decode(tp, tab.wc, g, gt, hi_i, lo_i, shl, shr, k0, k1);
+                        const __m256i qv1 = decode(tp + W, tab.wc, g, gt, hi_i, lo_i, shl, shr, k0, k1);
+                        for (int t = 0; t < NT; ++t) {
+                            const __m256i av0 = _mm256_broadcastsi128_si256(
+                                _mm_loadu_si128(reinterpret_cast<const __m128i*>(ap[t] + tk * 16)));
+                            const __m256i av1 = _mm256_broadcastsi128_si256(
+                                _mm_loadu_si128(reinterpret_cast<const __m128i*>(ap[t] + (tk + 1) * 16)));
+                            const __m256i p = _mm256_add_epi16(_mm256_maddubs_epi16(qv0, av0),
+                                                               _mm256_maddubs_epi16(qv1, av1));
+                            sum[t] = _mm256_add_epi32(sum[t], _mm256_madd_epi16(p, kOnes));
+                        }
+                    }
+                } else {
+                    for (int tk = 0; tk < 8; ++tk, tp += W) {
+                        const __m256i qv = decode(tp, tab.wc, g, gt, hi_i, lo_i, shl, shr, k0, k1);
                         const __m256i qa = _mm256_abs_epi8(qv);
                         for (int t = 0; t < NT; ++t) {
-                            const __m256i sa = _mm256_sign_epi8(av[t][tk], qv);
+                            const __m256i av = _mm256_broadcastsi128_si256(
+                                _mm_loadu_si128(reinterpret_cast<const __m128i*>(ap[t] + tk * 16)));
+                            const __m256i sa = _mm256_sign_epi8(av, qv);
                             sum[t] = _mm256_add_epi32(sum[t], _mm256_madd_epi16(_mm256_maddubs_epi16(qa, sa), kOnes));
                         }
                     }
@@ -358,6 +404,16 @@ void dispatch_v4(int nt, int W, const uint32_t* w, const float* s_row, float uni
     auto dec = [](const uint32_t* tp, int wc, int g, const GroupTab& gt, __m256i hi_i, __m256i lo_i, __m256i shl,
                   __m256i shr, __m256i k0, __m256i k1) noexcept {
         return decode_v4_group<Mode, FBits, L>(tp, wc, g, gt.base, hi_i, lo_i, shl, shr, k0, k1);
+    };
+    dispatch_nt<XorS8>(nt, W, w, s_row, unit, c_eff, n_in, a, out, r0, r1, tab, dec);
+}
+
+template<int Mode, int FBits, bool XorS8>
+void dispatch_v4_byte8(int nt, int W, const uint32_t* w, const float* s_row, float unit, float c_eff, int n_in,
+                       const FitqAct* const* a, float* const* out, int r0, int r1, const CodeTab& tab) {
+    auto dec = [](const uint32_t* tp, int, int g, const GroupTab&, __m256i, __m256i, __m256i, __m256i,
+                  __m256i k0, __m256i k1) noexcept {
+        return decode_v4_group_byte8<Mode, FBits>(tp, g, k0, k1);
     };
     dispatch_nt<XorS8>(nt, W, w, s_row, unit, c_eff, n_in, a, out, r0, r1, tab, dec);
 }
@@ -457,15 +513,15 @@ void rows_avx2(int type, const uint8_t* w, const float* s_row, float unit, int n
         case 3:
         case 4:  return v8_fn(std::integral_constant<int, kFitqModeQ2>{});
         case 5:  return dispatch_v4<kFitqModeQ2, 0, 32, false>(nt, c.W, wu, s_row, unit, c_eff, n_in, a, out, r0, r1, tab);
-        case 6:
+        case 6:  return dispatch_v4_byte8<kFitqModeQ3, 0, false>(nt, c.W, wu, s_row, unit, c_eff, n_in, a, out, r0, r1, tab);
         case 7:  return dispatch_v4<kFitqModeQ3, 0, 32, false>(nt, c.W, wu, s_row, unit, c_eff, n_in, a, out, r0, r1, tab);
-        case 8:  return dispatch_v4<kFitqModeQ2, 1, 32, false>(nt, c.W, wu, s_row, unit, c_eff, n_in, a, out, r0, r1, tab);
+        case 8:  return dispatch_v4_byte8<kFitqModeQ2, 1, false>(nt, c.W, wu, s_row, unit, c_eff, n_in, a, out, r0, r1, tab);
         case 9:  return dispatch_v4<kFitqModeQ2, 2, 24, false>(nt, c.W, wu, s_row, unit, c_eff, n_in, a, out, r0, r1, tab);
-        case 10:
+        case 10: return dispatch_v4_byte8<kFitqModeQ3, 2, false>(nt, c.W, wu, s_row, unit, c_eff, n_in, a, out, r0, r1, tab);
         case 11: return dispatch_v4<kFitqModeQ3, 2, 32, false>(nt, c.W, wu, s_row, unit, c_eff, n_in, a, out, r0, r1, tab);
-        case 12: return dispatch_v4<kFitqModeQ3, 3, 32, true>(nt, c.W, wu, s_row, unit, c_eff, n_in, a, out, r0, r1, tab);
+        case 12: return dispatch_v4_byte8<kFitqModeQ3, 3, true>(nt, c.W, wu, s_row, unit, c_eff, n_in, a, out, r0, r1, tab);
         case 13: return dispatch_v4<kFitqModeQ3, 4, 24, true>(nt, c.W, wu, s_row, unit, c_eff, n_in, a, out, r0, r1, tab);
-        default: return dispatch_v4<kFitqModeQ4, 4, 32, true>(nt, c.W, wu, s_row, unit, c_eff, n_in, a, out, r0, r1, tab);
+        default: return dispatch_v4_byte8<kFitqModeQ4, 4, true>(nt, c.W, wu, s_row, unit, c_eff, n_in, a, out, r0, r1, tab);
     }
 }
 
