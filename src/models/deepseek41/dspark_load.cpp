@@ -409,6 +409,7 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
                                                attn_out_scratch_bytes(cap_rows),
                                                any_fitq_dense ? kernels::fitq_dense_scratch_bytes((int64_t) ff, kInjectRows) : size_t(0),
                                                any_fitq_dense ? kernels::fitq_dense_scratch_bytes((int64_t) kAttnGroups * kAttnGroupIn, cap_rows) : size_t(0),
+                                               any_fitq_dense ? kernels::fitq_dense_scratch_bytes((int64_t) kN, cap_rows) : size_t(0),
                                                1 << 16});
     const size_t xq2_bytes = std::max<size_t>({q_path_scratch_bytes(cap_rows),
                                                 any_fitq_dense ? kernels::fitq_dense_scratch_bytes(kAttnQRank, cap_rows) : size_t(0),

@@ -17,6 +17,7 @@
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/fitq_kernels.hpp"
+#include "basalt/kernels/fitq_vhead.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/q6k_vhead.hpp"
 #include "basalt/log.hpp"
@@ -92,6 +93,7 @@ struct DsparkDrafter::Impl {
     Stage stage[kStages];
     W fc, head;
     bool head_on_main = false;     // true when head shares main's output.weight & vhead_proxy() on head_dev
+    bool head_plain8_packed = false;  // true when head.p is packed in-place as hi3+lo5 bit planes
     void* owned_vproxy = nullptr;  // 2-bit Q6_K proxy on drafter's own card when !head_on_main (freed in ~Impl)
     float *enc_norm = nullptr, *out_norm = nullptr, *conf_w = nullptr;
     uint16_t* h_w1 = nullptr;         // pinned mapped host BF16 markov_w1 (freed in ~Impl)

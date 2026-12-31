@@ -31,7 +31,8 @@ __global__ void __launch_bounds__(kHad) fitq_dense_in_kernel(const float* __rest
                                                              int8_t* __restrict__ out_a,
                                                              float* __restrict__ out_scale,
                                                              int32_t* __restrict__ out_sum,
-                                                             int n_in, int n_groups) {
+                                                             int n_in, int n_groups,
+                                                             float* __restrict__ zero_y, int zero_cols) {
     pdl_wait();
     __shared__ float sm[kHad];
     __shared__ float red4[4];
@@ -47,6 +48,11 @@ __global__ void __launch_bounds__(kHad) fitq_dense_in_kernel(const float* __rest
                                   out_a + (size_t) t * (size_t) total_in + (size_t) grp * (size_t) n_in,
                                   out_scale + (size_t) t * (size_t) total_blocks + (size_t) grp * (size_t) blocks_per_grp,
                                   out_sum + (size_t) t * (size_t) total_blocks + (size_t) grp * (size_t) blocks_per_grp);
+    if (zero_y != nullptr) {
+        float* yr = zero_y + (size_t) t * (size_t) zero_cols;
+        for (int i = blk_global * kHad + (int) threadIdx.x; i < zero_cols; i += (int) gridDim.x * kHad)
+            yr[i] = 0.0f;
+    }
     pdl_launch_dependents();
 }
 
@@ -97,18 +103,14 @@ void run_dense_gemm(int type, const cpu::FitqMatHeader& hdr, const void* blob, c
     float unit = 1.0f;
     std::memcpy(&unit, &hdr.unit_bits, 4);
 
-    uint8_t* p = reinterpret_cast<uint8_t*>(scratch);
-    const size_t rows = (size_t) T;
-    FitqActBuf act{};
-    act.a = (int8_t*) p;
-    p += al256(rows * (size_t) total_in);
-    act.scale = (float*) p;
-    p += al256(rows * (size_t) total_blocks * sizeof(float));
-    act.sum_a = (int32_t*) p;
+    FitqActBuf act = fitq_act_buf_at(scratch, total_in, total_blocks, T);
 
     cudaStream_t s = (cudaStream_t) stream;
+    const int bands = (int) (total_out / 16);
+    const int split_k = fitq_dense_decode_split_k(bands, (int) group_in, T);
     launch_pdl(fitq_dense_in_kernel, dim3((unsigned) total_blocks, (unsigned) T), dim3(kHad), 0, s,
-               x, sign_in, hdr.rot_in > 1, act.a, act.scale, act.sum_a, (int) group_in, n_groups);
+               x, sign_in, hdr.rot_in > 1, act.a, act.scale, act.sum_a, (int) group_in, n_groups,
+               split_k > 1 ? y : nullptr, (int) total_out);
 
     FitqDenseRowsArgs a{w, s_row, unit, act, y, (int) group_in, (int) group_out, n_groups, T, (int) total_in};
     if (!fitq_launch_dense_lo(type, a, stream) && !fitq_launch_dense_hi(type, a, stream)) {
@@ -134,6 +136,43 @@ size_t fitq_dense_scratch_bytes(int64_t max_k, int max_rows) {
     const size_t r = (size_t) max_rows;
     const size_t nb = (size_t) ((max_k + kHad - 1) / kHad);
     return al256(r * (size_t) max_k) + al256(r * nb * sizeof(float)) + al256(r * nb * sizeof(int32_t));
+}
+
+void fitq_dense_quantize_act(int type, const cpu::FitqMatHeader& hdr, const void* blob, const float* x,
+                             int64_t n_in, int64_t n_out, int T, void* scratch, void* stream) {
+    if (T <= 0) return;
+    if (!cpu::fitq_dense_supported(type) || hdr.magic != cpu::kFitqMatMagic || n_in <= 0 || n_out <= 0 ||
+        n_in % kHad != 0 || T > 65535) {
+        basalt::log::error("basalt", "fitq_dense_quantize_act: invalid config (type=%d, %lldx%lld, T=%d)",
+                           type, (long long) n_in, (long long) n_out, T);
+        std::exit(1);
+    }
+    const uint8_t* bp = reinterpret_cast<const uint8_t*>(blob);
+    const uint32_t* sign_in = (hdr.rot_in > 1)
+        ? reinterpret_cast<const uint32_t*>(bp + cpu::fitq_dense_sign_in_off(type, n_in, n_out))
+        : nullptr;
+    const int n_blocks = (int) (n_in / kHad);
+    FitqActBuf act = fitq_act_buf_at(scratch, n_in, n_blocks, T);
+    cudaStream_t s = (cudaStream_t) stream;
+    launch_pdl(fitq_dense_in_kernel, dim3((unsigned) n_blocks, (unsigned) T), dim3(kHad), 0, s,
+               x, sign_in, hdr.rot_in > 1, act.a, act.scale, act.sum_a, (int) n_in, 1, nullptr, 0);
+    check_cuda("fitq_dense_quantize_act");
+}
+
+void fitq_dense_act_slice(const void* src_scratch, int src_rows, int row0, int n_rows, int64_t n_in,
+                          void* dst_scratch, void* stream) {
+    if (n_rows <= 0) return;
+    const int64_t n_blocks = n_in / kHad;
+    FitqActBuf src = fitq_act_buf_at(const_cast<void*>(src_scratch), n_in, n_blocks, src_rows);
+    FitqActBuf dst = fitq_act_buf_at(dst_scratch, n_in, n_blocks, n_rows);
+    cudaStream_t s = (cudaStream_t) stream;
+    cudaMemcpyAsync(dst.a, src.a + (size_t) row0 * (size_t) n_in, (size_t) n_rows * (size_t) n_in,
+                    cudaMemcpyDeviceToDevice, s);
+    cudaMemcpyAsync(dst.scale, src.scale + (size_t) row0 * (size_t) n_blocks,
+                    (size_t) n_rows * (size_t) n_blocks * sizeof(float), cudaMemcpyDeviceToDevice, s);
+    cudaMemcpyAsync(dst.sum_a, src.sum_a + (size_t) row0 * (size_t) n_blocks,
+                    (size_t) n_rows * (size_t) n_blocks * sizeof(int32_t), cudaMemcpyDeviceToDevice, s);
+    check_cuda("fitq_dense_act_slice");
 }
 
 void fitq_dense_gemm(int type, const cpu::FitqMatHeader& hdr, const void* blob, const float* x, float* y,

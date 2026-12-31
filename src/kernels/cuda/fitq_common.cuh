@@ -159,31 +159,80 @@ __device__ __forceinline__ uint32_t q2_dev(uint32_t x) {
     return (x & 0x0F0F0F0Fu) + ((x >> 4) & 0x0F0F0F0Fu);
 }
 
+template <bool Enable>
+struct FitqFine3Lane {
+    __device__ __forceinline__ explicit FitqFine3Lane(int) {}
+};
+
+template <>
+struct FitqFine3Lane<true> {
+    int fa_src0, fb_src0, fa_sh, fb_sh;
+    uint32_t fa_mask, fb_mask;
+
+    __device__ __forceinline__ explicit FitqFine3Lane(int lane) {
+        const int g = lane >> 3, s = lane & 7;
+        fa_src0 = 3 * g + ((s < 6) ? (s >> 1) : (s - 6));
+        fb_src0 = 3 * g + ((s == 6) ? 1 : 2);
+        fa_sh = (s < 6) ? ((s & 1) * 3) : (s == 6 ? 6 : 7);
+        fb_sh = (s == 6) ? 4 : 5;
+        fa_mask = (s < 6) ? 0x07070707u : (s == 6 ? 0x03030303u : 0x01010101u);
+        fb_mask = (s < 6) ? 0u : (s == 6 ? 0x04040404u : 0x06060606u);
+    }
+};
+
+template <bool Separate>
+struct FitqStep1Lane {
+    __device__ __forceinline__ explicit FitqStep1Lane(int, int, int) {}
+    __device__ __forceinline__ int get_wi1(int wi0) const { return wi0 ^ 8; }
+    __device__ __forceinline__ int get_lwi1(int lwi0) const { return lwi0 ^ 8; }
+    __device__ __forceinline__ int get_off1(int off0) const { return off0; }
+};
+
+template <>
+struct FitqStep1Lane<true> {
+    int wi1, lwi1, off1;
+
+    __device__ __forceinline__ FitqStep1Lane(int w, int lw, int o) : wi1(w), lwi1(lw), off1(o) {}
+    __device__ __forceinline__ int get_wi1(int) const { return wi1; }
+    __device__ __forceinline__ int get_lwi1(int) const { return lwi1; }
+    __device__ __forceinline__ int get_off1(int) const { return off1; }
+};
+
 // Per-lane precomputed indices for register-only warp-shuffle V=4 decoding (steps lane and lane+32).
 template <int CodeIdx>
-struct FitqV4Lane {
-    int wi0, lwi0, off0, wi1, lwi1, off1;
+struct FitqV4Lane : private FitqFine3Lane<FitqTraits<CodeIdx>::f_bits == 3>,
+                    private FitqStep1Lane<!(FitqTraits<CodeIdx>::kS_c == 8 && FitqTraits<CodeIdx>::L == 32 &&
+                                            FitqTraits<CodeIdx>::wc == 16)> {
+    using T = FitqTraits<CodeIdx>;
+    static constexpr bool kByteAlignedStep = (T::kS_c == 8 && T::L == 32 && T::wc == 16);
+    using Fine3Base = FitqFine3Lane<T::f_bits == 3>;
+    using Step1Base = FitqStep1Lane<!kByteAlignedStep>;
+
+    int wi0, lwi0, off0;
     uint32_t k0, k1;
 
-    __device__ __forceinline__ explicit FitqV4Lane(int lane) {
-        using T = FitqTraits<CodeIdx>;
-        int s0 = (lane + 1) * T::kS_c - T::L;
-        if (s0 < 0) s0 += T::B;
+    __device__ __forceinline__ static int step_s(int step) {
+        int s = (step + 1) * T::kS_c - T::L;
+        if (s < 0) s += T::B;
+        return s;
+    }
+
+    __device__ __forceinline__ explicit FitqV4Lane(int lane)
+        : Fine3Base(lane),
+          Step1Base(step_s(lane + 32) >> 5,
+                    ((step_s(lane + 32) >> 5) + 1 < T::wc) ? ((step_s(lane + 32) >> 5) + 1) : 0,
+                    step_s(lane + 32) & 31) {
+        const int s0 = step_s(lane);
         wi0 = s0 >> 5;
         lwi0 = (wi0 + 1 < T::wc) ? (wi0 + 1) : 0;
         off0 = s0 & 31;
-        int s1 = (lane + 33) * T::kS_c - T::L;
-        if (s1 < 0) s1 += T::B;
-        wi1 = s1 >> 5;
-        lwi1 = (wi1 + 1 < T::wc) ? (wi1 + 1) : 0;
-        off1 = s1 & 31;
         const int ph = lane & 3;
         k0 = kK0[ph];
         k1 = kK1[ph];
     }
 
+    template <int Half>
     __device__ __forceinline__ uint32_t fine_step(uint32_t wf_reg, int t) const {
-        using T = FitqTraits<CodeIdx>;
         constexpr uint32_t M = 0xFFFFFFFFu;
         if constexpr (T::f_bits == 0) {
             return 0u;
@@ -194,20 +243,9 @@ struct FitqV4Lane {
         } else if constexpr (T::f_bits == 4) {
             return (__shfl_sync(M, wf_reg, t >> 1) >> (4 * (t & 1))) & 0x0F0F0F0Fu;
         } else {
-            const int g = t >> 3, s = t & 7;
-            const uint32_t u0 = __shfl_sync(M, wf_reg, 3 * g + 0);
-            const uint32_t u1 = __shfl_sync(M, wf_reg, 3 * g + 1);
-            const uint32_t u2 = __shfl_sync(M, wf_reg, 3 * g + 2);
-            switch (s) {
-                case 0: return u0 & 0x07070707u;
-                case 1: return (u0 >> 3) & 0x07070707u;
-                case 2: return u1 & 0x07070707u;
-                case 3: return (u1 >> 3) & 0x07070707u;
-                case 4: return u2 & 0x07070707u;
-                case 5: return (u2 >> 3) & 0x07070707u;
-                case 6: return ((u0 >> 6) & 0x03030303u) | ((u1 >> 4) & 0x04040404u);
-                default: return ((u1 >> 7) & 0x01010101u) | ((u2 >> 5) & 0x06060606u);
-            }
+            const uint32_t ua = __shfl_sync(M, wf_reg, this->fa_src0 + Half * 12);
+            const uint32_t ub = __shfl_sync(M, wf_reg, this->fb_src0 + Half * 12);
+            return ((ua >> this->fa_sh) & this->fa_mask) | ((ub >> this->fb_sh) & this->fb_mask);
         }
     }
 
@@ -239,13 +277,14 @@ struct FitqV4Lane {
         }
         // __funnelshift_l(lo, hi, shift) computes (hi << shift) | (lo >> (32 - shift)).
         uint32_t st0 = __funnelshift_l(__shfl_sync(M, wc_reg, lwi0), __shfl_sync(M, wc_reg, wi0), off0);
-        uint32_t st1 = __funnelshift_l(__shfl_sync(M, wc_reg, lwi1), __shfl_sync(M, wc_reg, wi1), off1);
+        uint32_t st1 = __funnelshift_l(__shfl_sync(M, wc_reg, this->get_lwi1(lwi0)),
+                                       __shfl_sync(M, wc_reg, this->get_wi1(wi0)), this->get_off1(off0));
         if constexpr (T::L == 24) {
             st0 >>= 8;
             st1 >>= 8;
         }
-        out0 = pack_step(st0, fine_step(wf_reg, lane));
-        out1 = pack_step(st1, fine_step(wf_reg, lane + 32));
+        out0 = pack_step(st0, fine_step<0>(wf_reg, lane));
+        out1 = pack_step(st1, fine_step<1>(wf_reg, lane + 32));
     }
 
     __device__ __forceinline__ void decode_pair(const uint32_t* w_kt0, int lane, uint32_t (&a)[4]) const {

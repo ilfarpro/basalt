@@ -60,6 +60,34 @@ void fitq_dequant_down_f16_multi(const NativeExpertLayout& L, const void* const*
 /// Bytes of scratch for `fitq_dense_gemm` / `fitq_dense_grouped_gemm` up to `max_k` (total input width) and `max_rows`.
 size_t fitq_dense_scratch_bytes(int64_t max_k, int max_rows);
 
+/// Internal dense/expert launchers split across fitq_rows_lo.cu (codes 0..7) and fitq_rows_hi.cu (codes 8..14 + plain8).
+struct FitqActBuf {
+    int8_t* a;         // [rows][stride_k]
+    float* scale;      // [rows][stride_k / 128]
+    int32_t* sum_a;    // [rows][stride_k / 128]
+};
+
+inline FitqActBuf fitq_act_buf_at(void* scratch, int64_t total_in, int64_t total_blocks, int T) {
+    auto al256 = [](size_t n) -> size_t { return (n + 255u) & ~size_t(255u); };
+    uint8_t* p = reinterpret_cast<uint8_t*>(scratch);
+    const size_t rows = (size_t) T;
+    FitqActBuf act{};
+    act.a = reinterpret_cast<int8_t*>(p);
+    p += al256(rows * (size_t) total_in);
+    act.scale = reinterpret_cast<float*>(p);
+    p += al256(rows * (size_t) total_blocks * sizeof(float));
+    act.sum_a = reinterpret_cast<int32_t*>(p);
+    return act;
+}
+
+/// Quantizes `T` activation rows into `scratch` (sized `fitq_dense_scratch_bytes(n_in, T)`) using `blob`'s `sign_in`.
+void fitq_dense_quantize_act(int type, const cpu::FitqMatHeader& hdr, const void* blob, const float* x,
+                             int64_t n_in, int64_t n_out, int T, void* scratch, void* stream);
+
+/// Copies rows `[row0, row0 + n_rows)` of a quantized `FitqActBuf` from `src_scratch` into `dst_scratch`.
+void fitq_dense_act_slice(const void* src_scratch, int src_rows, int row0, int n_rows, int64_t n_in,
+                          void* dst_scratch, void* stream);
+
 /// y[t * n_out + r] = (W * x[t])_r for `T >= 1` rows (x, y contiguous FP32). Handles rot_in/rot_out in {1, 128}.
 /// `hdr` is the host copy of the 32-byte FitqMatHeader at the start of `blob` (device pointer).
 void fitq_dense_gemm(int type, const cpu::FitqMatHeader& hdr, const void* blob, const float* x, float* y,
@@ -69,13 +97,6 @@ void fitq_dense_gemm(int type, const cpu::FitqMatHeader& hdr, const void* blob, 
 /// `x` is [T][n_groups * group_in], `y` is [T][n_groups * group_out]. `hdr` is host-side.
 void fitq_dense_grouped_gemm(int type, const cpu::FitqMatHeader& hdr, const void* blob, const float* x, float* y,
                              int64_t group_in, int64_t group_out, int n_groups, int T, void* scratch, void* stream);
-
-/// Internal dense/expert launchers split across fitq_rows_lo.cu (codes 0..7) and fitq_rows_hi.cu (codes 8..14 + plain8).
-struct FitqActBuf {
-    int8_t* a;         // [rows][stride_k]
-    float* scale;      // [rows][stride_k / 128]
-    int32_t* sum_a;    // [rows][stride_k / 128]
-};
 
 struct FitqExpertRowsArgs {
     const unsigned long long* grp_ptr;
@@ -110,6 +131,12 @@ struct FitqDenseRowsArgs {
     int T;
     int act_stride_k;  // n_groups * n_in
 };
+
+/// Deterministic split-K factor (2) for small-band decode dense GEMMs to fill all SMs while preserving IEEE-754
+/// commutativity (a + b == b + a) for bitwise decode invariance.
+inline int fitq_dense_decode_split_k(int bands, int n_in, int T) {
+    return (T <= 8 && bands > 0 && bands <= 160 && (n_in / 128) >= 8) ? 2 : 1;
+}
 
 bool fitq_launch_rows_lo(int type, const FitqExpertRowsArgs& a, void* stream);
 bool fitq_launch_rows_hi(int type, const FitqExpertRowsArgs& a, void* stream);

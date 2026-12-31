@@ -174,7 +174,15 @@ void DsparkDrafter::Impl::run_head(int n, bool draw_stochastic) {
     }
     {
         const kernels::PdlScope pdl_h(true, true);
-        if (kernels::cpu::fitq_dense_supported(head.type)) {
+        if (head_plain8_packed) {
+            if (n > 0) {
+                if (vhead_ws && kernels::fitq_plain8_vhead_supported(head.fitq_hdr, kN, (int) V, n)) {
+                    kernels::fitq_plain8_vhead(head.fitq_hdr, head.p, normed, logits, kN, (int) V, n, xq, vhead_ws, st);
+                } else {
+                    kernels::fitq_plain8_vexact(head.fitq_hdr, head.p, normed, logits, kN, (int) V, n, xq, st);
+                }
+            }
+        } else if (kernels::cpu::fitq_dense_supported(head.type)) {
             if (n > 0) {
                 kernels::fitq_dense_gemm(head.type, head.fitq_hdr, head.p, normed, logits, kN, (int) V, n, xq, st);
             }
@@ -415,7 +423,16 @@ void DsparkDrafter::Impl::run_head_batch(int S, int n, bool draw_stochastic) {
             dspark_compact_rows(normed, S, kT, n, kN, cur, st);
             head_in = cur;
         }
-        if (kernels::cpu::fitq_dense_supported(head.type)) {
+        if (head_plain8_packed) {
+            if (total_n > 0) {
+                if (vhead_ws && kernels::fitq_plain8_vhead_supported(head.fitq_hdr, kN, (int) V, total_n)) {
+                    kernels::fitq_plain8_vhead(head.fitq_hdr, head.p, head_in, logits, kN, (int) V, total_n, xq,
+                                               vhead_ws, st);
+                } else {
+                    kernels::fitq_plain8_vexact(head.fitq_hdr, head.p, head_in, logits, kN, (int) V, total_n, xq, st);
+                }
+            }
+        } else if (kernels::cpu::fitq_dense_supported(head.type)) {
             if (total_n > 0) {
                 kernels::fitq_dense_gemm(head.type, head.fitq_hdr, head.p, head_in, logits, kN, (int) V, total_n, xq,
                                          st);

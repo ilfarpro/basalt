@@ -479,10 +479,13 @@ uint64_t DsModel::session_rows_bytes(int card, bool logits_only) const {
     return logits + (logits_only || !tiers().draft ? 0 : dspark_feature_bytes(pack()));
 }
 
-size_t session_vhead_bytes(int n_embd) { return kernels::native_q8_1_bytes(n_embd, kMaxWindow); }
+size_t session_vhead_bytes(int n_embd) {
+    return std::max(kernels::native_q8_1_bytes(n_embd, kMaxWindow),
+                    kernels::fitq_dense_scratch_bytes(n_embd, kMaxWindow));
+}
 
 void Session::attach_vhead() {
-    if (head_q8_ || !m_.vhead_proxy() || !m_.vhead_ws()) return;
+    if (head_q8_ || (!m_.vhead_proxy() && !m_.vhead_plain8()) || !m_.vhead_ws()) return;
     core::OnDevice here(cs_[(size_t) head_].dev);
     const size_t bytes = session_vhead_bytes((int) g_.n_embd);
     if (cudaMalloc(&head_q8_, bytes) != cudaSuccess) {

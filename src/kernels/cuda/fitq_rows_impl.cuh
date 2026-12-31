@@ -77,6 +77,7 @@ __device__ __forceinline__ void load_plain8_a_pair_smem(const Plain8WarpSmem& sm
     a[3] = reinterpret_cast<const uint32_t*>(&sm.q[gid + 8][v1 ^ s])[tid];
 }
 
+template <bool Atomic = false>
 __device__ __forceinline__ void write_band_epilogue(const float* s_row_band, float unit, float c_eff,
                                                     const float (&acc)[4], float b0, float b1, int valid_tok,
                                                     int t0, int gid, int tid, float* y_base, int ld_y, int r_base) {
@@ -85,23 +86,36 @@ __device__ __forceinline__ void write_band_epilogue(const float* s_row_band, flo
     if (tid * 2 + 0 < valid_tok) {
         const float v0 = (c_eff == 0.0f) ? acc[0] : fmaf(-c_eff, b0, acc[0]);
         const float v2 = (c_eff == 0.0f) ? acc[2] : fmaf(-c_eff, b0, acc[2]);
-        y_base[(size_t) (t0 + tid * 2 + 0) * (size_t) ld_y + r_base + gid] = sc_r0 * v0;
-        y_base[(size_t) (t0 + tid * 2 + 0) * (size_t) ld_y + r_base + gid + 8] = sc_r1 * v2;
+        float* p0 = y_base + (size_t) (t0 + tid * 2 + 0) * (size_t) ld_y + r_base + gid;
+        if constexpr (Atomic) {
+            atomicAdd(p0, sc_r0 * v0);
+            atomicAdd(p0 + 8, sc_r1 * v2);
+        } else {
+            *p0 = sc_r0 * v0;
+            *(p0 + 8) = sc_r1 * v2;
+        }
     }
     if (tid * 2 + 1 < valid_tok) {
         const float v1 = (c_eff == 0.0f) ? acc[1] : fmaf(-c_eff, b1, acc[1]);
         const float v3 = (c_eff == 0.0f) ? acc[3] : fmaf(-c_eff, b1, acc[3]);
-        y_base[(size_t) (t0 + tid * 2 + 1) * (size_t) ld_y + r_base + gid] = sc_r0 * v1;
-        y_base[(size_t) (t0 + tid * 2 + 1) * (size_t) ld_y + r_base + gid + 8] = sc_r1 * v3;
+        float* p1 = y_base + (size_t) (t0 + tid * 2 + 1) * (size_t) ld_y + r_base + gid;
+        if constexpr (Atomic) {
+            atomicAdd(p1, sc_r0 * v1);
+            atomicAdd(p1 + 8, sc_r1 * v3);
+        } else {
+            *p1 = sc_r0 * v1;
+            *(p1 + 8) = sc_r1 * v3;
+        }
     }
 }
 
-template <int CodeIdx>
+template <int CodeIdx, bool SplitK = false>
 __device__ __forceinline__ void fitq_band_ksplit_cta(const uint32_t* w_band, const float* s_row_band, float unit,
                                                      const int8_t* a_base, const float* sc_base,
                                                      const int32_t* sa_base, int n_in, int act_stride_k, int t0,
                                                      int n_tok, float* y_base, int ld_y, int r_base,
-                                                     KSplitRedSmem& red, WarpTileSmem* ws, int warp, int lane) {
+                                                     KSplitRedSmem& red, WarpTileSmem* ws, int warp, int lane,
+                                                     int ks = 0, int n_ks = 1) {
     using T = FitqTraits<CodeIdx>;
     const int n_blocks = n_in / kHad;
     const int n_sc_blocks = act_stride_k / kHad;
@@ -114,7 +128,9 @@ __device__ __forceinline__ void fitq_band_ksplit_cta(const uint32_t* w_band, con
 
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float b0 = 0.0f, b1 = 0.0f;
-    for (int blk = warp; blk < n_blocks; blk += kRowsWarps) {
+    const int blk0 = SplitK ? (ks * kRowsWarps + warp) : warp;
+    const int blk_step = SplitK ? (kRowsWarps * n_ks) : kRowsWarps;
+    for (int blk = blk0; blk < n_blocks; blk += blk_step) {
         int32_t isum[4] = {0, 0, 0, 0};
 #pragma unroll
         for (int p = 0; p < 4; ++p) {
@@ -155,7 +171,7 @@ __device__ __forceinline__ void fitq_band_ksplit_cta(const uint32_t* w_band, con
             b0 += red.b[w][tid * 2 + 0];
             b1 += red.b[w][tid * 2 + 1];
         }
-        write_band_epilogue(s_row_band, unit, T::c_eff, acc, b0, b1, valid_tok, t0, gid, tid, y_base, ld_y, r_base);
+        write_band_epilogue<SplitK>(s_row_band, unit, T::c_eff, acc, b0, b1, valid_tok, t0, gid, tid, y_base, ld_y, r_base);
     }
 }
 
@@ -222,18 +238,21 @@ __device__ __forceinline__ void fitq_band_ws_warp(const uint32_t* w_band, const 
     }
 }
 
+template <bool SplitK = false>
 __device__ __forceinline__ void plain8_band_ksplit_cta(const uint8_t* w_band, const float* s_row_band,
                                                        const int8_t* a_base, const float* sc_base, int n_in,
                                                        int act_stride_k, int t0, int n_tok, float* y_base, int ld_y,
                                                        int r_base, KSplitRedSmem& red, Plain8WarpSmem& sm, int warp,
-                                                       int lane) {
+                                                       int lane, int ks = 0, int n_ks = 1) {
     const int n_blocks = n_in / kHad;
     const int n_sc_blocks = act_stride_k / kHad;
     const int gid = lane >> 2, tid = lane & 3;
     const int valid_tok = min(8, n_tok);
     const bool tok_ok = (gid < valid_tok);
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (int blk = warp; blk < n_blocks; blk += kRowsWarps) {
+    const int blk0 = SplitK ? (ks * kRowsWarps + warp) : warp;
+    const int blk_step = SplitK ? (kRowsWarps * n_ks) : kRowsWarps;
+    for (int blk = blk0; blk < n_blocks; blk += blk_step) {
         int32_t isum[4] = {0, 0, 0, 0};
         const int kblk = blk * kHad;
         load_plain8_block128_swizzled(w_band, n_in, kblk, sm, lane);
@@ -268,7 +287,7 @@ __device__ __forceinline__ void plain8_band_ksplit_cta(const uint8_t* w_band, co
         for (int w = 0; w < kRowsWarps - 1; ++w)
 #pragma unroll
             for (int i = 0; i < 4; ++i) acc[i] += red.acc[w][lane][i];
-        write_band_epilogue(s_row_band, 1.0f, 0.0f, acc, 0.0f, 0.0f, valid_tok, t0, gid, tid, y_base, ld_y, r_base);
+        write_band_epilogue<SplitK>(s_row_band, 1.0f, 0.0f, acc, 0.0f, 0.0f, valid_tok, t0, gid, tid, y_base, ld_y, r_base);
     }
 }
 
@@ -362,9 +381,10 @@ __device__ __forceinline__ void fitq_expert_rows_stage(unsigned bx, unsigned by,
     }
 }
 
-template <int CodeIdx>
-__device__ __forceinline__ void fitq_dense_decode_stage(unsigned bx, unsigned by, unsigned tx, KSplitRedSmem& red,
-                                                        WarpTileSmem* smem, FitqDenseRowsArgs a) {
+template <int CodeIdx, bool SplitK = false>
+__device__ __forceinline__ void fitq_dense_decode_stage(unsigned bx, unsigned by, unsigned bz, unsigned gz,
+                                                        unsigned tx, KSplitRedSmem& red, WarpTileSmem* smem,
+                                                        FitqDenseRowsArgs a) {
     pdl_wait();
     using T = FitqTraits<CodeIdx>;
     const int warp = (int) (tx >> 5), lane = (int) (tx & 31);
@@ -376,12 +396,13 @@ __device__ __forceinline__ void fitq_dense_decode_stage(unsigned bx, unsigned by
     const int grp = band_global / bands_per_group, band_in_g = band_global % bands_per_group;
     const uint32_t* w_band = reinterpret_cast<const uint32_t*>(a.w) +
                              (size_t) band_global * (size_t) (a.n_in / 16) * (size_t) T::W;
-    fitq_band_ksplit_cta<CodeIdx>(w_band, a.s_row + band_global * 16, a.unit,
-                                  a.act.a + (size_t) grp * (size_t) a.n_in,
-                                  a.act.scale + (size_t) (grp * a.n_in / kHad),
-                                  a.act.sum_a + (size_t) (grp * a.n_in / kHad),
-                                  a.n_in, a.act_stride_k, t0, a.T - t0, a.y, a.n_groups * a.n_out,
-                                  grp * a.n_out + band_in_g * 16, red, smem ? &smem[warp] : nullptr, warp, lane);
+    fitq_band_ksplit_cta<CodeIdx, SplitK>(w_band, a.s_row + band_global * 16, a.unit,
+                                          a.act.a + (size_t) grp * (size_t) a.n_in,
+                                          a.act.scale + (size_t) (grp * a.n_in / kHad),
+                                          a.act.sum_a + (size_t) (grp * a.n_in / kHad),
+                                          a.n_in, a.act_stride_k, t0, a.T - t0, a.y, a.n_groups * a.n_out,
+                                          grp * a.n_out + band_in_g * 16, red, smem ? &smem[warp] : nullptr, warp, lane,
+                                          SplitK ? (int) bz : 0, SplitK ? (int) gz : 1);
 }
 
 template <int CodeIdx, int NT>
@@ -406,8 +427,10 @@ __device__ __forceinline__ void fitq_dense_ws_stage(unsigned bx, unsigned by, un
                                    grp * a.n_out + band_in_g * 16, smem ? &smem[warp] : nullptr, lane);
 }
 
-__device__ __forceinline__ void plain8_dense_decode_stage(unsigned bx, unsigned by, unsigned tx, KSplitRedSmem& red,
-                                                          Plain8WarpSmem& sm, FitqDenseRowsArgs a) {
+template <bool SplitK = false>
+__device__ __forceinline__ void plain8_dense_decode_stage(unsigned bx, unsigned by, unsigned bz, unsigned gz,
+                                                          unsigned tx, KSplitRedSmem& red, Plain8WarpSmem& sm,
+                                                          FitqDenseRowsArgs a) {
     pdl_wait();
     const int warp = (int) (tx >> 5), lane = (int) (tx & 31);
     const int t0 = (int) by * 8;
@@ -415,11 +438,12 @@ __device__ __forceinline__ void plain8_dense_decode_stage(unsigned bx, unsigned 
     const int bands_per_group = a.n_out / 16, band_global = (int) bx;
     if (band_global >= a.n_groups * bands_per_group) return;
     const int grp = band_global / bands_per_group, band_in_g = band_global % bands_per_group;
-    plain8_band_ksplit_cta(a.w + (size_t) band_global * 16u * (size_t) a.n_in, a.s_row + band_global * 16,
-                           a.act.a + (size_t) grp * (size_t) a.n_in,
-                           a.act.scale + (size_t) (grp * a.n_in / kHad),
-                           a.n_in, a.act_stride_k, t0, a.T - t0, a.y, a.n_groups * a.n_out,
-                           grp * a.n_out + band_in_g * 16, red, sm, warp, lane);
+    plain8_band_ksplit_cta<SplitK>(a.w + (size_t) band_global * 16u * (size_t) a.n_in, a.s_row + band_global * 16,
+                                   a.act.a + (size_t) grp * (size_t) a.n_in,
+                                   a.act.scale + (size_t) (grp * a.n_in / kHad),
+                                   a.n_in, a.act_stride_k, t0, a.T - t0, a.y, a.n_groups * a.n_out,
+                                   grp * a.n_out + band_in_g * 16, red, sm, warp, lane,
+                                   SplitK ? (int) bz : 0, SplitK ? (int) gz : 1);
 }
 
 template <int NT>

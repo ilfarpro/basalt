@@ -25,6 +25,7 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/kernels/cpu/fitq_cpu.hpp"
 #include "basalt/kernels/fitq_kernels.hpp"
+#include "basalt/kernels/fitq_vhead.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/platform/memory.hpp"
 #include "models/deepseek41/attn_batch.hpp"
@@ -308,9 +309,9 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
                type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S;
     };
     const bool all_stq = !pack_.experts.empty() && std::all_of(pack_.experts.begin(), pack_.experts.end(), layer_is_trellis);
-    s.fetch_spill_hits = gpus_.cards.size() <= 1 && (all_stq || std::all_of(s.layers.begin(), s.layers.end(), [&](const auto& layer) {
+    s.fetch_spill_hits = all_stq || std::all_of(s.layers.begin(), s.layers.end(), [&](const auto& layer) {
         return layer.expert_gu_type.empty() && compact_iq(layer.gu_type) && compact_iq(layer.d_type);
-    }));
+    });
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
     s.admit_margin = kAdmitMargin;
@@ -749,16 +750,20 @@ model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique
     }
     if (cards() == 1 && !shared_tier_.empty() && shared_tier_[0].tier)
         warm_cpu_prefill_rates(*this, *shared_tier_[0].tier, card_device(0), tier_lo(0), tier_layers(0));
-    // Allocate and pack the optional 2-bit Q6_K verify-head proxy strictly after expert-tier attachment so zero
-    // expert slots are ever displaced and tight or partially GPU-resident cards pay 0 bytes.
+    // Allocate and pack the optional verify-head strictly after expert-tier attachment so zero
+    // expert slots are ever displaced. FITQ_PLAIN8 repacks in place (0 extra weight VRAM); Q6_K allocates a 2-bit proxy.
     const DevTensor* head = tensor("output.weight");
     const bool q6k_head = head && head->ptr && head->type == 14 &&
                           kernels::q6k_vhead_supported((int) pack_.geo.n_embd, pack_.geo.n_vocab, 1);
+    const bool plain8_head = head && head->ptr && head->type == kernels::cpu::kFitqPlain8 &&
+                             kernels::fitq_plain8_vhead_supported(head->fitq_hdr, (int) pack_.geo.n_embd,
+                                                                  pack_.geo.n_vocab, 1);
     const size_t pb = q6k_head ? kernels::q6k_vproxy_bytes((int) pack_.geo.n_embd, pack_.geo.n_vocab) : 0;
-    const size_t wsb = q6k_head ? kernels::q6k_vhead_scratch_bytes() : 0;
+    const size_t wsb = q6k_head ? kernels::q6k_vhead_scratch_bytes()
+                                : (plain8_head ? kernels::fitq_plain8_vhead_scratch_bytes() : 0);
     const bool explicit_cap = tiers_.expert_cache > 0 || diag_tier_vram_ >= 0;
-    const auto can_fit_vhead = [&](int card, uint64_t need_bytes) -> bool {
-        if (!q6k_head || card < 0 || card >= cards()) return false;
+    const auto can_fit_vhead = [&](int card, uint64_t need_bytes, bool in_place) -> bool {
+        if ((!q6k_head && !plain8_head) || card < 0 || card >= cards()) return false;
         core::OnDevice here(card_device(card));
         uint64_t free_b = 0, total_b = 0;
         std::string why;
@@ -771,6 +776,7 @@ model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique
             kvp.reservoir.floor_bytes(), kvp.floor_one_conv, tr.caches, tr.copies, tr.modules);
         VheadProxyBudget b;
         b.has_q6k_head = true;
+        b.in_place = in_place;
         b.explicit_tier_cap = explicit_cap;
         b.all_experts_on_gpu = (t == nullptr) || (t->gpu_slots() >= total_exp);
         b.free_bytes = free_b;
@@ -780,10 +786,37 @@ model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique
         b.proxy_bytes = need_bytes;
         return vhead_proxy_fits(b);
     };
-    if (q6k_head) {
+    if (plain8_head) {
+        const size_t act_b = session_vhead_bytes((int) pack_.geo.n_embd);
+        const uint64_t need = (uint64_t) wsb + (uint64_t) sessions.size() * (uint64_t) act_b;
+        if (can_fit_vhead(head_card(), need, /*in_place=*/true)) {
+            core::OnDevice here(head->device);
+            if (cudaMalloc(&vhead_ws_, wsb) == cudaSuccess && cudaMemset(vhead_ws_, 0, wsb) == cudaSuccess) {
+                kernels::fitq_plain8_vpack(head->ptr, head->fitq_hdr, (int) pack_.geo.n_embd, pack_.geo.n_vocab,
+                                           nullptr);
+                if (cudaDeviceSynchronize() == cudaSuccess) {
+                    vhead_plain8_ = true;
+                    basalt::log::info("basalt deepseek41",
+                                      "fitq_plain8_vhead: in-place hi3+lo5 on GPU %d (0 MiB proxy)", head->device);
+                    for (auto& s : sessions)
+                        if (s) attach_session_vhead(*s);
+                } else {
+                    cudaFree(vhead_ws_);
+                    vhead_ws_ = nullptr;
+                    cudaGetLastError();
+                }
+            } else {
+                if (vhead_ws_) {
+                    cudaFree(vhead_ws_);
+                    vhead_ws_ = nullptr;
+                }
+                cudaGetLastError();
+            }
+        }
+    } else if (q6k_head) {
         const size_t q8b = session_vhead_bytes((int) pack_.geo.n_embd);
         const uint64_t need = (uint64_t) pb + (uint64_t) wsb + (uint64_t) sessions.size() * (uint64_t) q8b;
-        if (can_fit_vhead(head_card(), need)) {
+        if (can_fit_vhead(head_card(), need, /*in_place=*/false)) {
             core::OnDevice here(head->device);
             if (cudaMalloc(&vhead_proxy_, pb) == cudaSuccess && cudaMalloc(&vhead_ws_, wsb) == cudaSuccess &&
                 cudaMemset(vhead_ws_, 0, wsb) == cudaSuccess) {
@@ -814,7 +847,9 @@ model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique
         }
     }
     if (std::shared_ptr<DsparkDrafter> d = shared_drafter_.lock()) {
-        const bool allow_owned = drafter_card_ != head_card() && can_fit_vhead(drafter_card_, (uint64_t) pb + (uint64_t) wsb);
+        const bool allow_owned =
+            drafter_card_ != head_card() &&
+            can_fit_vhead(drafter_card_, (uint64_t) pb + (uint64_t) wsb, plain8_head);
         d->attach_vhead_proxy(allow_owned);
     }
     return {};

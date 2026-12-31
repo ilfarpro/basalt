@@ -24,14 +24,14 @@ __global__ void __launch_bounds__(kRowsWarps * 32) fitq_expert_lo_kernel(FitqExp
     }
 }
 
-template <int CodeIdx>
+template <int CodeIdx, bool SplitK>
 __global__ void __launch_bounds__(kRowsWarps * 32) fitq_dense_lo_dec_kernel(FitqDenseRowsArgs a) {
     __shared__ KSplitRedSmem red;
     if constexpr (CodeIdx < 5) {
         __shared__ WarpTileSmem smem[kRowsWarps];
-        fitq_dev::fitq_dense_decode_stage<CodeIdx>(blockIdx.x, blockIdx.y, threadIdx.x, red, smem, a);
+        fitq_dev::fitq_dense_decode_stage<CodeIdx, SplitK>(blockIdx.x, blockIdx.y, blockIdx.z, gridDim.z, threadIdx.x, red, smem, a);
     } else {
-        fitq_dev::fitq_dense_decode_stage<CodeIdx>(blockIdx.x, blockIdx.y, threadIdx.x, red, nullptr, a);
+        fitq_dev::fitq_dense_decode_stage<CodeIdx, SplitK>(blockIdx.x, blockIdx.y, blockIdx.z, gridDim.z, threadIdx.x, red, nullptr, a);
     }
 }
 
@@ -55,7 +55,11 @@ template <int CodeIdx>
 void launch_dense_lo(const FitqDenseRowsArgs& a, cudaStream_t s) {
     const int bands = (a.n_groups * a.n_out) / 16;
     if (a.T <= 8) {
-        launch_pdl(fitq_dense_lo_dec_kernel<CodeIdx>, dim3((unsigned) bands, 1u), dim3(kRowsWarps * 32), 0, s, a);
+        const int sk = fitq_dense_decode_split_k(bands, a.n_in, a.T);
+        if (sk > 1)
+            launch_pdl(fitq_dense_lo_dec_kernel<CodeIdx, true>, dim3((unsigned) bands, 1u, (unsigned) sk), dim3(kRowsWarps * 32), 0, s, a);
+        else
+            launch_pdl(fitq_dense_lo_dec_kernel<CodeIdx, false>, dim3((unsigned) bands, 1u), dim3(kRowsWarps * 32), 0, s, a);
     } else if (a.T <= 32) {
         const dim3 grid((unsigned) ((bands + kRowsWarps - 1) / kRowsWarps), (unsigned) ((a.T + 31) / 32));
         launch_pdl(fitq_dense_lo_ws_kernel<CodeIdx, 4>, grid, dim3(kRowsWarps * 32), 0, s, a);

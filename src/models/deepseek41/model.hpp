@@ -121,9 +121,10 @@ public:
     bool router_stored_bf16(const std::string& name, const TensorRef& t) const {
         return is_router_weight(name) && (t.type == 30 || router_bf16_.count(name) != 0);
     }
-    /// 2-bit proxy and shared scratch for kernels::q6k_vhead (live on card_device(head_card())); null when absent.
+    /// 2-bit proxy and shared scratch for kernels::q6k_vhead / fitq_plain8_vhead (live on head_card()).
     void* vhead_proxy() const { return vhead_proxy_; }
     void* vhead_ws() const { return vhead_ws_; }
+    bool vhead_plain8() const { return vhead_plain8_; }
     /// The adapters served beside the weights; null: none.
     const adapter::Bank* adapters() const { return pack_.geo.adapter_rank > 0 ? &bank_ : nullptr; }
     adapter::Places places() const { return adapter_places(pack_.geo, pack_.engram.layers, pack_.engram.hash.n_cols() * 256); }
@@ -258,7 +259,8 @@ private:
     adapter::Bank bank_;
     std::unordered_set<std::string> router_bf16_;   ///< F32 router tensors verified exact BF16 at open/plan time
     void* vhead_proxy_ = nullptr;             ///< 2-bit proxy of Q6_K output.weight on card_device(head_card())
-    void* vhead_ws_ = nullptr;                ///< shared 256 KiB scratch for kernels::q6k_vhead on head_card()
+    void* vhead_ws_ = nullptr;                ///< shared 256 KiB scratch for kernels::q6k_vhead / fitq_plain8_vhead
+    bool vhead_plain8_ = false;               ///< true when output.weight is packed in-place as hi3+lo5 bit planes
     std::string diag_dump_, path_;
     int diag_tier_ram_ = -1, diag_tier_vram_ = -1;
     model::GpuCards gpus_;                    ///< the cards the load received
