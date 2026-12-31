@@ -7,7 +7,7 @@ All supported weights are copied natively with zero re-quantization:
                  exact F32/BF16 tensors, and the 11 tiny indexer matrices decoded FP64->BF16
   engram         packedrow rows (types 260..274: [F16 scale | streams]), unit recorded in meta.engram.fitq_unit
   vision/mmproj  vision tower reconstructed FP64->BF16 as a deepseek41v clip GGUF (unless --no-vision)
-  dspark/gguf    omitted by default (Stage 1), or passed through from --dspark / --sections-from
+  dspark/gguf    native FITQ2 dflash GGUF built from mtp.* tensors when present in fitq_manifest.json
 """
 from __future__ import annotations
 
@@ -35,6 +35,8 @@ EXPERT_RE = re.compile(r"^layers\.(\d+)\.ffn\.experts\.(\d+)\.(gate_up|down)$")
 ENGRAM_RE = re.compile(r"^layers\.(\d+)\.engram\.embed\.weight$")
 LAYER_RE = re.compile(r"^layers\.(\d+)\.(.+)$")
 MTP_RE = re.compile(r"^mtp\.")
+MTP_STAGE_RE = re.compile(r"^mtp\.(\d+)\.(.+)$")
+MTP_EXP_RE = re.compile(r"^ffn\.experts\.(\d+)\.(gate_up|down)$")
 VISION_RE = re.compile(r"^(vision\.|aligner\.|image_)")
 
 TYPE_ID_EXTRA = {"F32": 0, "BF16": 30, "INT8ROW": FQ.FITQ_INT8ROW, "PLAIN8": FQ.FITQ_PLAIN8}
@@ -231,6 +233,166 @@ def _decode_to_bf16_from_rec(cache: _ShardCache, rec: dict, name: str) -> np.nda
     raise FQ.FitqError(f"{name}: cannot decode kind {kind!r} to BF16")
 
 
+def _mtp_tensor_shards(tmeta: dict) -> list[int]:
+    return [int(rec["shard"]) for tname, rec in tmeta.items() if rec["kind"] != "signs" and MTP_RE.match(tname)]
+
+
+def build_fitq_dspark_gguf(
+    d: pathlib.Path,
+    out_path: pathlib.Path,
+    *,
+    manifest: dict | None = None,
+    cache: _ShardCache | None = None,
+    cfg: dict | None = None,
+    typed_tok: dict | None = None,
+    name: str | None = None,
+    mark_consumed: bool = False,
+) -> bool:
+    """Build a native FITQ 2.0 `dspark/gguf` from mtp.* tensors in a FITQ checkpoint directory.
+
+    Returns False if `fitq_manifest.json` contains no `mtp.*` tensors.
+    """
+    import deepseek41_release as R
+    from gguf_writer import GGUFWriter
+
+    d = pathlib.Path(d)
+    if manifest is None:
+        manifest = FQ.load_manifest_v2(d)
+    tmeta = manifest["tensors"]
+    mtp_tensors = {tn: rec for tn, rec in tmeta.items() if rec["kind"] != "signs" and MTP_RE.match(tn)}
+    if not mtp_tensors:
+        return False
+
+    if cfg is None:
+        cfg = json.loads((d / "config.json").read_text(encoding="utf-8"))
+    if cfg.get("model_type") != "deepseek_v41":
+        raise FQ.FitqError(f"DSpark FITQ2 currently supports deepseek_v41, got {cfg.get('model_type')!r}")
+    tc = cfg.get("text_config", cfg)
+    n_stage = int(tc["num_nextn_predict_layers"])
+    n_exp = int(tc["dspark_n_routed_experts"])
+    n_embd = int(tc["hidden_size"])
+    n_ff = int(tc["moe_intermediate_size"])
+    o_groups = int(tc["o_groups"])
+    if name is None:
+        name = d.name
+    if typed_tok is None:
+        typed_tok, _ = R.model_kv(d, cfg, name)
+    if cache is None:
+        cache = _ShardCache(d, manifest, stream=False)
+
+    experts_map: dict[tuple[int, int], dict[str, dict]] = {}
+    dense_items: dict[str, tuple[str, dict]] = {}
+    dropped_shards: list[int] = []
+    for tname, rec in mtp_tensors.items():
+        m = MTP_STAGE_RE.match(tname)
+        if not m:
+            raise FQ.FitqError(f"unexpected MTP tensor name {tname}")
+        s, rest = int(m.group(1)), m.group(2)
+        if s >= n_stage:
+            raise FQ.FitqError(f"MTP stage {s} out of range ({n_stage}) for {tname}")
+        if rest in R.DSPARK_DROPPED:
+            dropped_shards.append(int(rec["shard"]))
+            continue
+        em = MTP_EXP_RE.match(rest)
+        if em:
+            e, role = int(em.group(1)), em.group(2)
+            experts_map.setdefault((s, e), {})[role] = rec
+        elif rest in R.LAYER:
+            dense_items[f"blk.{s}.{R.LAYER[rest]}"] = (tname, rec)
+        elif rest in R.DSPARK_ROOT:
+            dense_items[R.DSPARK_ROOT[rest]] = (tname, rec)
+        else:
+            raise FQ.FitqError(f"unknown MTP tensor {tname}")
+
+    for s in range(n_stage):
+        for e in range(n_exp):
+            pair = experts_map.get((s, e))
+            if not pair or "gate_up" not in pair or "down" not in pair:
+                raise FQ.FitqError(f"missing FITQ DSpark expert ({s}, {e})")
+
+    gv = GGUFWriter(alignment=32)
+    for k, (t, val) in R.dspark_kv(cfg, typed_tok, name).items():
+        gv.add(k, val, t)
+
+    with tempfile.TemporaryDirectory(prefix="ds41-fitq-dspark-", dir=out_path.parent) as tmp_dir:
+        tmp = pathlib.Path(tmp_dir)
+        # 1. Non-expert tensors (dense FITQ2 blobs + exact F32 / BF16 Markov)
+        for gname, (tname, rec) in sorted(dense_items.items()):
+            kind = rec["kind"]
+            sh = int(rec["shard"])
+            if kind in ("packed", "plain8"):
+                groups = o_groups if gname.endswith(".attn_output_a.weight") else 1
+                blob, tid, shape_gguf = _pack_dense_from_rec(cache, rec, tname, groups=groups)
+                gv.add_raw(gname, shape_gguf, _type_name_of_id(tid), blob)
+            elif kind == "exact":
+                arr = cache.read_part(sh, rec["parts"]["data"])
+                shape_gguf = [int(x) for x in reversed(rec["shape"])]
+                if gname in ("markov_w1.weight", "markov_w2.weight"):
+                    bf = _exact_to_bf16_u16(arr, rec["dtype"])
+                    gv.add_raw(gname, shape_gguf, "BF16", bf.tobytes())
+                else:
+                    f32 = _exact_to_f32(arr, rec["dtype"])
+                    if not np.isfinite(f32).all():
+                        raise FQ.FitqError(f"{tname}: non-finite value")
+                    gv.add_raw(gname, shape_gguf, "F32", f32.tobytes())
+            else:
+                raise FQ.FitqError(f"{tname}: unexpected DSpark FITQ kind {kind!r}")
+            if mark_consumed:
+                cache.mark_consumed(sh)
+
+        # 2. Routed experts per stage: contiguous FITQ2 expert blobs
+        exp_gu_tid: int | None = None
+        exp_dn_tid: int | None = None
+        for s in range(n_stage):
+            sp = tmp / f"dspark_stage_{s}.fitq"
+            s_blen = -1
+            with sp.open("wb") as fh:
+                for e in range(n_exp):
+                    gu_r = experts_map[(s, e)]["gate_up"]
+                    dn_r = experts_map[(s, e)]["down"]
+                    c_gu = FQ.CODES_V2[gu_r["code"]]
+                    c_dn = FQ.CODES_V2[dn_r["code"]]
+                    if exp_gu_tid is None:
+                        exp_gu_tid, exp_dn_tid = c_gu.type_id, c_dn.type_id
+                    elif exp_gu_tid != c_gu.type_id or exp_dn_tid != c_dn.type_id:
+                        raise FQ.FitqError(
+                            f"DSpark stage {s} expert {e} has mixed FITQ types ({c_gu.name}/{c_dn.name})"
+                        )
+                    gu_sh, dn_sh = int(gu_r["shard"]), int(dn_r["shard"])
+                    gu_om = FQ.transpose_streams_output_major(
+                        cache.read_part(gu_sh, gu_r["parts"]["streams"], "U32"), 2 * n_ff, n_embd, c_gu.W)
+                    dn_om = FQ.transpose_streams_output_major(
+                        cache.read_part(dn_sh, dn_r["parts"]["streams"], "U32"), n_embd, n_ff, c_dn.W)
+                    gu_sr = cache.read_part(gu_sh, gu_r["parts"]["s_row"], "F32")
+                    dn_sr = cache.read_part(dn_sh, dn_r["parts"]["s_row"], "F32")
+                    gu_sin = cache.get_sign(gu_r["sign_in"])
+                    gu_sout = cache.read_part(gu_sh, gu_r["parts"]["out_signs"], "U32")
+                    dn_sin = cache.get_sign(dn_r["sign_in"])
+                    dn_sout = cache.read_part(dn_sh, dn_r["parts"]["out_signs"], "U32")
+                    blob = FQ.pack_expert_blob(
+                        gu_om, dn_om, gu_sr, dn_sr, gu_sin, gu_sout, dn_sin, dn_sout,
+                        float(gu_r["unit"]), float(dn_r["unit"]), n_embd, n_ff, f"MTP{s}.E{e}")
+                    if s_blen < 0:
+                        s_blen = len(blob)
+                    elif len(blob) != s_blen:
+                        raise FQ.FitqError(f"DSpark stage {s} expert {e} blob size mismatch")
+                    fh.write(blob)
+                    if mark_consumed:
+                        cache.mark_consumed(gu_sh)
+                        cache.mark_consumed(dn_sh)
+            assert exp_gu_tid is not None and s_blen > 0
+            gv.add_file(f"blk.{s}.ffn_fitq_exps.weight", [s_blen, n_exp], _type_name_of_id(exp_gu_tid), sp)
+            print(f"  DSpark stage {s} FITQ2 experts staged ({n_exp} x {s_blen} B)", flush=True)
+
+        if exp_gu_tid is not None and exp_dn_tid is not None and exp_dn_tid != exp_gu_tid:
+            gv.add("dflash.fitq.expert_down_type", exp_dn_tid, "u32")
+        if mark_consumed:
+            for sh in dropped_shards:
+                cache.mark_consumed(sh)
+        gv.write(out_path)
+    return True
+
+
 def convert_fitq_deepseek41(a, Job, source_record) -> None:
     """Entry point for tools/convert/convert.py --fitq DIR on a DeepSeek-V4.1 FITQ 2.0 checkpoint."""
     import arch as A
@@ -350,7 +512,7 @@ def convert_fitq_deepseek41(a, Job, source_record) -> None:
             if rec["kind"] == "signs":
                 cache.open_shard(int(rec["shard"]))
 
-        # Count non-sign, non-MTP tensors per shard so --stream-shards deletes each shard only after its last read.
+        # Count non-sign tensors per shard so --stream-shards deletes each shard only after its last read.
         for _, rec in gguf_items.values():
             cache.add_consumer(int(rec["shard"]))
         for pair in engram_gate.values():
@@ -363,6 +525,9 @@ def convert_fitq_deepseek41(a, Job, source_record) -> None:
             cache.add_consumer(int(rec["shard"]))
         for _, rec in engram_map.values():
             cache.add_consumer(int(rec["shard"]))
+        mtp_shards = _mtp_tensor_shards(tmeta)
+        for sh in mtp_shards:
+            cache.add_consumer(sh)
 
         total_engram_rows = sum(int(engram_map[l][1]["shape"][0]) for l in engram_layers)
         engram_tid = engram_code.row_type_id
@@ -564,6 +729,17 @@ def convert_fitq_deepseek41(a, Job, source_record) -> None:
 
         job.chunks("engram", engram_chunks())
 
+        dspark_meta = None
+        if mtp_shards:
+            ds_path = spool / "dspark.gguf"
+            if build_fitq_dspark_gguf(d, ds_path, manifest=manifest, cache=cache, cfg=cfg,
+                                      typed_tok=typed_tok, name=name, mark_consumed=True):
+                job.file("dspark/gguf", ds_path)
+                ds_path.unlink(missing_ok=True)
+                sizes = {e[0]: e[2] for e in w.entries}
+                dspark_meta = {"section": "dspark/gguf", "bytes": sizes["dspark/gguf"], "architecture": "dflash"}
+                print(f"  FITQ2 dspark/gguf written ({sizes['dspark/gguf'] / (1 << 30):.3f} GiB)", flush=True)
+
         extra = arch.meta_extra(kv, info, {et.name: et})
         extra["engram"]["fitq_unit"] = engram_unit
         meta = {
@@ -577,7 +753,7 @@ def convert_fitq_deepseek41(a, Job, source_record) -> None:
             **extra,
             "mtp": None,
             "vision": vision_meta,
-            "dspark": None,
+            "dspark": dspark_meta,
             "fitq": {
                 "dir": d.name,
                 "version": 2,
