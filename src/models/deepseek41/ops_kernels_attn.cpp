@@ -256,14 +256,20 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
             err = "deepseek41: unsupported mixed non-FITQ wo_a with FITQ wo_b";
             return false;
         }
-        kernels::fitq_dense_grouped_gemm(oa->type, oa->fitq_hdr, oa->ptr, q_, oa_,
-                                         kAttnGroupIn, kAttnOutRank, kAttnGroups, R, xq_, stream);
-        if (ob_fq) {
-            kernels::fitq_dense_gemm(ob->type, ob->fitq_hdr, ob->ptr, oa_, out,
-                                     kAttnGroups * kAttnOutRank, kAttnEmbd, R, xq_, stream);
+        if (ob_fq && !touched(il, At::Out)) {
+            kernels::fitq_dense_grouped_then_dense(oa->type, oa->fitq_hdr, oa->ptr, ob->type, ob->fitq_hdr, ob->ptr,
+                                                   q_, oa_, out, kAttnGroupIn, kAttnOutRank, kAttnGroups, kAttnEmbd,
+                                                   R, xq_, stream);
         } else {
-            kernels::native_quantize_q8_1(oa_, xq_, kAttnGroups * kAttnOutRank, R, stream);
-            kernels::native_mmvq(ob->type, ob->ptr, xq_, out, kAttnGroups * kAttnOutRank, kAttnEmbd, R, stream);
+            kernels::fitq_dense_grouped_gemm(oa->type, oa->fitq_hdr, oa->ptr, q_, oa_,
+                                             kAttnGroupIn, kAttnOutRank, kAttnGroups, R, xq_, stream);
+            if (ob_fq) {
+                kernels::fitq_dense_gemm(ob->type, ob->fitq_hdr, ob->ptr, oa_, out,
+                                         kAttnGroups * kAttnOutRank, kAttnEmbd, R, xq_, stream);
+            } else {
+                kernels::native_quantize_q8_1(oa_, xq_, kAttnGroups * kAttnOutRank, R, stream);
+                kernels::native_mmvq(ob->type, ob->ptr, xq_, out, kAttnGroups * kAttnOutRank, kAttnEmbd, R, stream);
+            }
         }
     } else {
         AttnOutWeights ow{oa->ptr, oa->type, ob->ptr, ob->type};

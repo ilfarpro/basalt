@@ -463,4 +463,45 @@ __device__ __forceinline__ void plain8_dense_ws_stage(unsigned bx, unsigned by, 
                             grp * a.n_out + band_in_g * 16, sm, lane);
 }
 
+template <int CodeIdx, bool SplitK = false>
+__device__ __forceinline__ void fitq_dense_pair_decode_stage(unsigned bx, unsigned by, unsigned bz, unsigned gz,
+                                                             unsigned tx, KSplitRedSmem& red, WarpTileSmem* smem,
+                                                             FitqDensePairArgs a) {
+    pdl_wait();
+    using T = FitqTraits<CodeIdx>;
+    const int warp = (int) (tx >> 5), lane = (int) (tx & 31);
+    const int t0 = (int) by * 8;
+    if (t0 >= a.T) return;
+    const int bands = a.n_out / 16;
+    if ((int) bx >= 2 * bands) return;
+    const bool second = ((int) bx >= bands);
+    const int band = second ? (int) bx - bands : (int) bx;
+    const uint32_t* w_band = reinterpret_cast<const uint32_t*>(second ? a.w1 : a.w0) +
+                             (size_t) band * (size_t) (a.n_in / 16) * (size_t) T::W;
+    fitq_band_ksplit_cta<CodeIdx, SplitK>(w_band, (second ? a.s_row1 : a.s_row0) + band * 16,
+                                          second ? a.unit1 : a.unit0, a.act.a, a.act.scale, a.act.sum_a,
+                                          a.n_in, a.n_in, t0, a.T - t0, second ? a.y1 : a.y0, a.n_out,
+                                          band * 16, red, smem ? &smem[warp] : nullptr, warp, lane,
+                                          SplitK ? (int) bz : 0, SplitK ? (int) gz : 1);
+}
+
+template <bool SplitK = false>
+__device__ __forceinline__ void plain8_dense_pair_decode_stage(unsigned bx, unsigned by, unsigned bz, unsigned gz,
+                                                               unsigned tx, KSplitRedSmem& red, Plain8WarpSmem& sm,
+                                                               FitqDensePairArgs a) {
+    pdl_wait();
+    const int warp = (int) (tx >> 5), lane = (int) (tx & 31);
+    const int t0 = (int) by * 8;
+    if (t0 >= a.T) return;
+    const int bands = a.n_out / 16;
+    if ((int) bx >= 2 * bands) return;
+    const bool second = ((int) bx >= bands);
+    const int band = second ? (int) bx - bands : (int) bx;
+    plain8_band_ksplit_cta<SplitK>((second ? a.w1 : a.w0) + (size_t) band * 16u * (size_t) a.n_in,
+                                   (second ? a.s_row1 : a.s_row0) + band * 16, a.act.a, a.act.scale,
+                                   a.n_in, a.n_in, t0, a.T - t0, second ? a.y1 : a.y0, a.n_out,
+                                   band * 16, red, sm, warp, lane,
+                                   SplitK ? (int) bz : 0, SplitK ? (int) gz : 1);
+}
+
 }  // namespace basalt::kernels::fitq_dev

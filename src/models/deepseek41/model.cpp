@@ -178,6 +178,33 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
     basalt::log::info("basalt deepseek41", "%zu dense tensors, %.2f GiB on the GPU", dev_.size(),
                  (double) total / (1024.0 * 1024.0 * 1024.0));
 
+    // Check per-layer FITQ2 shared gate/up sign_in equality once at load time (enables fused pair + single A8 quant).
+    sh_gu_same_sign_in_.assign((size_t) pack_.geo.n_layers, 0);
+    for (int il = 0; il < pack_.geo.n_layers; ++il) {
+        const std::string pfx = "blk." + std::to_string(il) + ".";
+        const auto gi = pack_.tensors.find(pfx + "ffn_gate_shexp.weight");
+        const auto ui = pack_.tensors.find(pfx + "ffn_up_shexp.weight");
+        const DevTensor* gd = tensor(il, "ffn_gate_shexp.weight");
+        const DevTensor* ud = tensor(il, "ffn_up_shexp.weight");
+        if (gi == pack_.tensors.end() || ui == pack_.tensors.end() || !gd || !ud) continue;
+        if (!kernels::cpu::fitq_dense_supported(gd->type) || gd->type != ud->type) continue;
+        if (gd->fitq_hdr.rot_in != ud->fitq_hdr.rot_in || gd->fitq_hdr.n_in != ud->fitq_hdr.n_in ||
+            gd->fitq_hdr.n_out != ud->fitq_hdr.n_out) continue;
+        if (gd->fitq_hdr.rot_in <= 1) {
+            sh_gu_same_sign_in_[(size_t) il] = 1;
+            continue;
+        }
+        const size_t sb = kernels::cpu::fitq_sign_bytes((int) gd->fitq_hdr.n_in);
+        const size_t goff = kernels::cpu::fitq_dense_sign_in_off(gd->type, gd->fitq_hdr.n_in, gd->fitq_hdr.n_out);
+        const size_t uoff = kernels::cpu::fitq_dense_sign_in_off(ud->type, ud->fitq_hdr.n_in, ud->fitq_hdr.n_out);
+        std::vector<uint8_t> gb(sb), ub(sb);
+        if (goff + sb <= gi->second.bytes && uoff + sb <= ui->second.bytes &&
+            platform::pread_all(embd_fd_, gb.data(), sb, gi->second.offset + goff) &&
+            platform::pread_all(embd_fd_, ub.data(), sb, ui->second.offset + uoff) && gb == ub) {
+            sh_gu_same_sign_in_[(size_t) il] = 1;
+        }
+    }
+
     if (pack_.engram.present) {
         engram_ = std::make_unique<ngram::PleReader>();
         const EngramInfo& e = pack_.engram;

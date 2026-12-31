@@ -125,25 +125,36 @@ __device__ __forceinline__ int32_t warp_sum_i(int32_t v) {
     return v;
 }
 
-// In-place normalized Sylvester Hadamard-128: warp shuffles for len 1..16, only 2 __syncthreads() for len 32/64.
-__device__ __forceinline__ void hadamard128_smem(float* sm, int tx) {
-    float v = sm[tx];
+// Normalized Sylvester Hadamard-128 split into warp-shuffle H_32 and cross-warp 4-way butterfly (1 barrier total).
+__device__ __forceinline__ float hadamard128_h32(float v, int tx) {
 #pragma unroll
     for (int len = 1; len < 32; len <<= 1) {
         const float b = __shfl_xor_sync(0xFFFFFFFFu, v, len);
         v = (tx & len) ? (b - v) : (v + b);
     }
-    sm[tx] = v;
+    return v;
+}
+
+__device__ __forceinline__ float hadamard128_h4_from_sm(const float* sm, int tx) {
+    const int lane = tx & 31;
+    const float a0 = sm[lane], a1 = sm[lane + 32], a2 = sm[lane + 64], a3 = sm[lane + 96];
+    const float u0 = (tx & 32) ? (a0 - a1) : (a0 + a1);
+    const float u1 = (tx & 32) ? (a2 - a3) : (a2 + a3);
+    const float res = (tx & 64) ? (u0 - u1) : (u0 + u1);
+    return res * 0.08838834764831844f;   // 1.0f / sqrtf(128.0f)
+}
+
+__device__ __forceinline__ float hadamard128_reg(float v, float* sm, int tx) {
+    sm[tx] = hadamard128_h32(v, tx);
     __syncthreads();
-    const float b32 = sm[tx ^ 32];
-    v = (tx & 32) ? (b32 - v) : (v + b32);
+    return hadamard128_h4_from_sm(sm, tx);
+}
+
+// In-place normalized Sylvester Hadamard-128 (preserves sm[] output semantics for callers reading sm afterwards).
+__device__ __forceinline__ void hadamard128_smem(float* sm, int tx) {
+    const float r = hadamard128_reg(sm[tx], sm, tx);
     __syncthreads();
-    sm[tx] = v;
-    __syncthreads();
-    const float b64 = sm[tx ^ 64];
-    v = (tx & 64) ? (b64 - v) : (v + b64);
-    __syncthreads();
-    sm[tx] = v * 0.08838834764831844f;   // 1.0f / sqrtf(128.0f)
+    sm[tx] = r;
     __syncthreads();
 }
 

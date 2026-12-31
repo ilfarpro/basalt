@@ -807,6 +807,14 @@ bool KernelOps::shared_impl(int il, int T, const float* x, float* out, void* str
     const int nf = g_.n_ff_exp * std::max(g_.n_shared, 1);
     const bool gu_fq = kernels::cpu::fitq_dense_supported(gt->type) || kernels::cpu::fitq_dense_supported(up->type);
     const bool dn_fq = kernels::cpu::fitq_dense_supported(dn->type);
+    if (gu_fq && dn_fq && gt->type == up->type && m_.sh_gu_same_sign_in(il) &&
+        !touched(il, At::Gate) && !touched(il, At::Up) && !touched(il, At::Down)) {
+        kernels::fitq_dense_pair_swiglu_down(gt->type, gt->fitq_hdr, gt->ptr, up->fitq_hdr, up->ptr,
+                                             dn->type, dn->fitq_hdr, dn->ptr, x, sh_g_, sh_u_, out,
+                                             kAttnEmbd, nf, T, g_.clamp_shexp[(size_t) il], sh_q1_, sh_q2_, stream);
+        adapt(il, {{At::DownAfter, out}}, out, T, 0, stream);
+        return true;
+    }
     if (gu_fq) {
         dense_f32(*gt, x, sh_q1_, sh_g_, kAttnEmbd, nf, T, stream);
         dense_f32(*up, x, sh_q1_, sh_u_, kAttnEmbd, nf, T, stream);

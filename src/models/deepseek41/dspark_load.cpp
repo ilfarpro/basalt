@@ -256,6 +256,27 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
                          kernels::cpu::fitq_dense_supported(s.sh_gate.type) ||
                          kernels::cpu::fitq_dense_supported(s.sh_up.type) ||
                          kernels::cpu::fitq_dense_supported(s.sh_down.type);
+        if (ok && kernels::cpu::fitq_dense_supported(s.sh_gate.type) && s.sh_gate.type == s.sh_up.type &&
+            s.sh_gate.fitq_hdr.rot_in == s.sh_up.fitq_hdr.rot_in &&
+            s.sh_gate.fitq_hdr.n_in == s.sh_up.fitq_hdr.n_in &&
+            s.sh_gate.fitq_hdr.n_out == s.sh_up.fitq_hdr.n_out) {
+            if (s.sh_gate.fitq_hdr.rot_in <= 1) {
+                s.sh_gu_same_sign_in = true;
+            } else {
+                const TensorInfo* gt = find(b + "ffn_gate_shexp.weight");
+                const TensorInfo* ut = find(b + "ffn_up_shexp.weight");
+                if (gt && ut) {
+                    const size_t sb = kernels::cpu::fitq_sign_bytes((int) s.sh_gate.fitq_hdr.n_in);
+                    const size_t goff = kernels::cpu::fitq_dense_sign_in_off(
+                        s.sh_gate.type, s.sh_gate.fitq_hdr.n_in, s.sh_gate.fitq_hdr.n_out);
+                    const size_t uoff = kernels::cpu::fitq_dense_sign_in_off(
+                        s.sh_up.type, s.sh_up.fitq_hdr.n_in, s.sh_up.fitq_hdr.n_out);
+                    s.sh_gu_same_sign_in =
+                        std::memcmp(static_cast<const uint8_t*>(g->tensor_data(*gt)) + goff,
+                                    static_cast<const uint8_t*>(g->tensor_data(*ut)) + uoff, sb) == 0;
+                }
+            }
+        }
         const TensorInfo* fexp = g->find(b + "ffn_fitq_exps.weight");
         if (ok && fexp) {
             const int gu_type = (int) fexp->type;

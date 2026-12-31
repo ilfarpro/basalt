@@ -121,6 +121,10 @@ public:
     bool router_stored_bf16(const std::string& name, const TensorRef& t) const {
         return is_router_weight(name) && (t.type == 30 || router_bf16_.count(name) != 0);
     }
+    /// True when layer `il`'s FITQ 2.0 shared gate and up projections share identical `rot_in` and `sign_in`.
+    bool sh_gu_same_sign_in(int il) const {
+        return il >= 0 && (size_t) il < sh_gu_same_sign_in_.size() && sh_gu_same_sign_in_[(size_t) il] != 0;
+    }
     /// 2-bit proxy and shared scratch for kernels::q6k_vhead / fitq_plain8_vhead (live on head_card()).
     void* vhead_proxy() const { return vhead_proxy_; }
     void* vhead_ws() const { return vhead_ws_; }
@@ -258,6 +262,7 @@ private:
     std::map<std::string, DevTensor> dev_;
     adapter::Bank bank_;
     std::unordered_set<std::string> router_bf16_;   ///< F32 router tensors verified exact BF16 at open/plan time
+    std::vector<uint8_t> sh_gu_same_sign_in_;       ///< per-layer flag: shared gate/up FITQ sign_in vectors match
     void* vhead_proxy_ = nullptr;             ///< 2-bit proxy of Q6_K output.weight on card_device(head_card())
     void* vhead_ws_ = nullptr;                ///< shared 256 KiB scratch for kernels::q6k_vhead / fitq_plain8_vhead
     bool vhead_plain8_ = false;               ///< true when output.weight is packed in-place as hi3+lo5 bit planes

@@ -11,11 +11,10 @@
 
 namespace basalt::kernels::fitq_dev {
 
-// Quantizes one 128-value block in `sm[128]` (already rotated if sign_in != nullptr) to int8 + scale + sum_a.
-__device__ __forceinline__ void quant_a8_block128(float* sm, int tx, int8_t* dst_a, float* dst_scale, int32_t* dst_sum,
-                                                  float* red4) {
-    float v = fabsf(sm[tx]);
-    v = warp_max(v);
+// Quantizes one 128-value block held in register `val` to int8 + scale + sum_a (2 barriers, no sm[] round-trip).
+__device__ __forceinline__ void quant_a8_block128_reg(float val, int tx, int8_t* dst_a, float* dst_scale,
+                                                      int32_t* dst_sum, float* red4) {
+    float v = warp_max(fabsf(val));
     if ((tx & 31) == 0) red4[tx >> 5] = v;
     __syncthreads();
     float amax = fmaxf(fmaxf(red4[0], red4[1]), fmaxf(red4[2], red4[3]));
@@ -23,7 +22,7 @@ __device__ __forceinline__ void quant_a8_block128(float* sm, int tx, int8_t* dst
     if (amax < 1e-8f) amax = 1e-8f;
     const float s_inv = 127.0f / amax;
     const float sc = amax / 127.0f;
-    float r = rintf(sm[tx] * s_inv);
+    float r = rintf(val * s_inv);
     r = fminf(127.0f, fmaxf(-127.0f, r));
     const int32_t qi = (int32_t) r;
     dst_a[tx] = (int8_t) qi;
@@ -34,7 +33,12 @@ __device__ __forceinline__ void quant_a8_block128(float* sm, int tx, int8_t* dst
         *dst_scale = sc;
         *dst_sum = __float_as_int(red4[0]) + __float_as_int(red4[1]) + __float_as_int(red4[2]) + __float_as_int(red4[3]);
     }
-    __syncthreads();
+}
+
+// Quantizes one 128-value block in `sm[128]` (already rotated if sign_in != nullptr) to int8 + scale + sum_a.
+__device__ __forceinline__ void quant_a8_block128(float* sm, int tx, int8_t* dst_a, float* dst_scale, int32_t* dst_sum,
+                                                  float* red4) {
+    quant_a8_block128_reg(sm[tx], tx, dst_a, dst_scale, dst_sum, red4);
 }
 
 __device__ __forceinline__ void fitq_in_block_stage(const float* src, const uint32_t* sign_in, bool do_rot, int blk,
@@ -43,10 +47,8 @@ __device__ __forceinline__ void fitq_in_block_stage(const float* src, const uint
     const int off = blk * kHad;
     float v = src[off + tx];
     if (do_rot && sign_in) v *= sign_mul_dev(sign_in, off + tx);
-    sm[tx] = v;
-    __syncthreads();
-    if (do_rot) hadamard128_smem(sm, tx);
-    quant_a8_block128(sm, tx, out_a + off, out_scale + blk, out_sum + blk, red4);
+    if (do_rot) v = hadamard128_reg(v, sm, tx);
+    quant_a8_block128_reg(v, tx, out_a + off, out_scale + blk, out_sum + blk, red4);
 }
 
 __device__ __forceinline__ float fitq_swiglu_dev(float g, float u, float limit, float g_cap, float u_cap) {

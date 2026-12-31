@@ -60,6 +60,7 @@ struct W {
 
 struct Stage {
     W wq_a, wq_b, wkv, wo_a, wo_b, sh_gate, sh_up, sh_down, gate_exps, up_exps, down_exps, fitq_exps;
+    bool sh_gu_same_sign_in = false;
     bool is_fitq_exps = false;
     kernels::NativeExpertLayout fitq_exp_layout{};
     float *q_norm = nullptr, *kv_norm = nullptr, *sinks = nullptr, *attn_norm = nullptr, *ffn_norm = nullptr;

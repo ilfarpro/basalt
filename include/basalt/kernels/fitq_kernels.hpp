@@ -132,6 +132,38 @@ struct FitqDenseRowsArgs {
     int act_stride_k;  // n_groups * n_in
 };
 
+struct FitqDensePairArgs {
+    const uint8_t* w0;
+    const uint8_t* w1;
+    const float* s_row0;
+    const float* s_row1;
+    float unit0;
+    float unit1;
+    FitqActBuf act;
+    float* y0;         // [T][n_out]
+    float* y1;         // [T][n_out]
+    int n_in;
+    int n_out;
+    int T;
+};
+
+/// Paired shared-expert gate+up -> unrotate+SwiGLU+rotate+A8 -> down (single input quantization when `g_hdr` and
+/// `u_hdr` share identical `rot_in`/`sign_in`, checked by the caller at load time).
+void fitq_dense_pair_swiglu_down(int gu_type, const cpu::FitqMatHeader& g_hdr, const void* g_blob,
+                                 const cpu::FitqMatHeader& u_hdr, const void* u_blob,
+                                 int dn_type, const cpu::FitqMatHeader& d_hdr, const void* d_blob,
+                                 const float* x, float* sh_g, float* sh_u, float* out,
+                                 int64_t n_in, int64_t n_ff, int T, float swiglu_limit,
+                                 void* act_in_scr, void* act_mid_scr, void* stream);
+
+/// Block-diagonal grouped dense projection `a` followed immediately by dense projection `b`, fusing `a`'s output
+/// unrotation with `b`'s input rotation + A8 quantization into a single kernel.
+void fitq_dense_grouped_then_dense(int a_type, const cpu::FitqMatHeader& a_hdr, const void* a_blob,
+                                   int b_type, const cpu::FitqMatHeader& b_hdr, const void* b_blob,
+                                   const float* x, float* mid, float* y,
+                                   int64_t group_in, int64_t group_out, int n_groups, int64_t final_out,
+                                   int T, void* scratch, void* stream);
+
 /// Deterministic split-K factor (2) for small-band decode dense GEMMs to fill all SMs while preserving IEEE-754
 /// commutativity (a + b == b + a) for bitwise decode invariance.
 inline int fitq_dense_decode_split_k(int bands, int n_in, int T) {
@@ -142,5 +174,7 @@ bool fitq_launch_rows_lo(int type, const FitqExpertRowsArgs& a, void* stream);
 bool fitq_launch_rows_hi(int type, const FitqExpertRowsArgs& a, void* stream);
 bool fitq_launch_dense_lo(int type, const FitqDenseRowsArgs& a, void* stream);
 bool fitq_launch_dense_hi(int type, const FitqDenseRowsArgs& a, void* stream);
+bool fitq_launch_dense_pair_lo(int type, const FitqDensePairArgs& a, void* stream);
+bool fitq_launch_dense_pair_hi(int type, const FitqDensePairArgs& a, void* stream);
 
 }  // namespace basalt::kernels

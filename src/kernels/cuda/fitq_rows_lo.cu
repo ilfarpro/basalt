@@ -51,6 +51,19 @@ void launch_expert_lo(const FitqExpertRowsArgs& a, cudaStream_t s) {
     launch_pdl(fitq_expert_lo_kernel<CodeIdx>, grid, dim3(kRowsWarps * 32), 0, s, a);
 }
 
+template <int CodeIdx, bool SplitK>
+__global__ void __launch_bounds__(kRowsWarps * 32) fitq_dense_pair_lo_dec_kernel(FitqDensePairArgs a) {
+    __shared__ KSplitRedSmem red;
+    if constexpr (CodeIdx < 5) {
+        __shared__ WarpTileSmem smem[kRowsWarps];
+        fitq_dev::fitq_dense_pair_decode_stage<CodeIdx, SplitK>(blockIdx.x, blockIdx.y, blockIdx.z, gridDim.z,
+                                                                threadIdx.x, red, smem, a);
+    } else {
+        fitq_dev::fitq_dense_pair_decode_stage<CodeIdx, SplitK>(blockIdx.x, blockIdx.y, blockIdx.z, gridDim.z,
+                                                                threadIdx.x, red, nullptr, a);
+    }
+}
+
 template <int CodeIdx>
 void launch_dense_lo(const FitqDenseRowsArgs& a, cudaStream_t s) {
     const int bands = (a.n_groups * a.n_out) / 16;
@@ -66,6 +79,23 @@ void launch_dense_lo(const FitqDenseRowsArgs& a, cudaStream_t s) {
     } else {
         const dim3 grid((unsigned) ((bands + kRowsWarps - 1) / kRowsWarps), (unsigned) ((a.T + 63) / 64));
         launch_pdl(fitq_dense_lo_ws_kernel<CodeIdx, 8>, grid, dim3(kRowsWarps * 32), 0, s, a);
+    }
+}
+
+template <int CodeIdx>
+void launch_dense_pair_lo(const FitqDensePairArgs& a, cudaStream_t s) {
+    if (a.T <= 8) {
+        const int bands = a.n_out / 16;
+        const int sk = fitq_dense_decode_split_k(bands, a.n_in, a.T);
+        if (sk > 1)
+            launch_pdl(fitq_dense_pair_lo_dec_kernel<CodeIdx, true>, dim3((unsigned) (2 * bands), 1u, (unsigned) sk),
+                       dim3(kRowsWarps * 32), 0, s, a);
+        else
+            launch_pdl(fitq_dense_pair_lo_dec_kernel<CodeIdx, false>, dim3((unsigned) (2 * bands), 1u),
+                       dim3(kRowsWarps * 32), 0, s, a);
+    } else {
+        launch_dense_lo<CodeIdx>({a.w0, a.s_row0, a.unit0, a.act, a.y0, a.n_in, a.n_out, 1, a.T, a.n_in}, s);
+        launch_dense_lo<CodeIdx>({a.w1, a.s_row1, a.unit1, a.act, a.y1, a.n_in, a.n_out, 1, a.T, a.n_in}, s);
     }
 }
 
@@ -99,6 +129,22 @@ bool fitq_launch_dense_lo(int type, const FitqDenseRowsArgs& a, void* stream) {
         case 5: launch_dense_lo<5>(a, s); return true;
         case 6: launch_dense_lo<6>(a, s); return true;
         case 7: launch_dense_lo<7>(a, s); return true;
+        default: return false;
+    }
+}
+
+bool fitq_launch_dense_pair_lo(int type, const FitqDensePairArgs& a, void* stream) {
+    if (a.T <= 0) return true;
+    cudaStream_t s = (cudaStream_t) stream;
+    switch (type - cpu::kFitqTypeBase) {
+        case 0: launch_dense_pair_lo<0>(a, s); return true;
+        case 1: launch_dense_pair_lo<1>(a, s); return true;
+        case 2: launch_dense_pair_lo<2>(a, s); return true;
+        case 3: launch_dense_pair_lo<3>(a, s); return true;
+        case 4: launch_dense_pair_lo<4>(a, s); return true;
+        case 5: launch_dense_pair_lo<5>(a, s); return true;
+        case 6: launch_dense_pair_lo<6>(a, s); return true;
+        case 7: launch_dense_pair_lo<7>(a, s); return true;
         default: return false;
     }
 }

@@ -89,20 +89,18 @@ __global__ void __launch_bounds__(kHad) fitq_mid_kernel(const unsigned long long
     const size_t vo = grp_vec_off ? (size_t) grp_vec_off[g] : vec_off;
     const fitq_dev::FitqExpertTailDev tl = fitq_dev::fitq_expert_tail_dev(blob + vo, n_embd, n_ff);
 
-    sm_g[tx] = gu[(size_t) e * (size_t) n_ff + off + tx];
-    sm_u[tx] = gu[((size_t) cap_entries + (size_t) e) * (size_t) n_ff + off + tx];
+    sm_g[tx] = fitq_dev::hadamard128_h32(gu[(size_t) e * (size_t) n_ff + off + tx], tx);
+    sm_u[tx] = fitq_dev::hadamard128_h32(gu[((size_t) cap_entries + (size_t) e) * (size_t) n_ff + off + tx], tx);
     __syncthreads();
-    fitq_dev::hadamard128_smem(sm_g, tx);
-    fitq_dev::hadamard128_smem(sm_u, tx);
-    const float gv = sm_g[tx] * fitq_dev::sign_mul_dev(tl.gu_sign_out, off + tx);
-    const float uv = sm_u[tx] * fitq_dev::sign_mul_dev(tl.gu_sign_out, n_ff + off + tx);
-    sm_g[tx] = fitq_dev::fitq_swiglu_dev(gv, uv, swiglu_limit, gate_softcap, up_softcap) *
-               fitq_dev::sign_mul_dev(tl.dn_sign_in, off + tx);
+    const float gv = fitq_dev::hadamard128_h4_from_sm(sm_g, tx) * fitq_dev::sign_mul_dev(tl.gu_sign_out, off + tx);
+    const float uv = fitq_dev::hadamard128_h4_from_sm(sm_u, tx) * fitq_dev::sign_mul_dev(tl.gu_sign_out, n_ff + off + tx);
+    const float h0 = fitq_dev::fitq_swiglu_dev(gv, uv, swiglu_limit, gate_softcap, up_softcap) *
+                     fitq_dev::sign_mul_dev(tl.dn_sign_in, off + tx);
     __syncthreads();
-    fitq_dev::hadamard128_smem(sm_g, tx);
-    fitq_dev::quant_a8_block128(sm_g, tx, out_a + (size_t) e * (size_t) n_ff + off,
-                                out_scale + (size_t) e * (size_t) n_blocks + blk,
-                                out_sum + (size_t) e * (size_t) n_blocks + blk, red4);
+    const float h = fitq_dev::hadamard128_reg(h0, sm_g, tx);
+    fitq_dev::quant_a8_block128_reg(h, tx, out_a + (size_t) e * (size_t) n_ff + off,
+                                    out_scale + (size_t) e * (size_t) n_blocks + blk,
+                                    out_sum + (size_t) e * (size_t) n_blocks + blk, red4);
     pdl_launch_dependents();
 }
 
@@ -128,10 +126,8 @@ __global__ void __launch_bounds__(kHad) fitq_out_kernel(const unsigned long long
     const size_t vo = grp_vec_off ? (size_t) grp_vec_off[g] : vec_off;
     const fitq_dev::FitqExpertTailDev tl = fitq_dev::fitq_expert_tail_dev(blob + vo, n_embd, n_ff);
 
-    sm[tx] = dn[(size_t) e * (size_t) n_embd + off + tx];
-    __syncthreads();
-    fitq_dev::hadamard128_smem(sm, tx);
-    out[(size_t) ent_dst[e] * (size_t) n_embd + off + tx] = sm[tx] * fitq_dev::sign_mul_dev(tl.dn_sign_out, off + tx);
+    const float v = fitq_dev::hadamard128_reg(dn[(size_t) e * (size_t) n_embd + off + tx], sm, tx);
+    out[(size_t) ent_dst[e] * (size_t) n_embd + off + tx] = v * fitq_dev::sign_mul_dev(tl.dn_sign_out, off + tx);
     pdl_launch_dependents();
 }
 

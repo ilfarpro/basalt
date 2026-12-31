@@ -87,16 +87,16 @@ void DsparkDrafter::Impl::run_body() {
         if (oa_fq) a.out = attn;
         else a.xq_out = xq;
         sparse_mqa(a, mws, st);
-        if (oa_fq) {
+        if (oa_fq && ob_fq) {
+            kernels::fitq_dense_grouped_then_dense(s.wo_a.type, s.wo_a.fitq_hdr, s.wo_a.p,
+                                                   s.wo_b.type, s.wo_b.fitq_hdr, s.wo_b.p,
+                                                   attn, oa, attn_o, kAttnGroupIn, kAttnOutRank, kAttnGroups, kN,
+                                                   kT, xq, st);
+        } else if (oa_fq) {
             kernels::fitq_dense_grouped_gemm(s.wo_a.type, s.wo_a.fitq_hdr, s.wo_a.p, attn, oa, kAttnGroupIn,
                                              kAttnOutRank, kAttnGroups, kT, xq, st);
-            if (ob_fq) {
-                kernels::fitq_dense_gemm(s.wo_b.type, s.wo_b.fitq_hdr, s.wo_b.p, oa, attn_o,
-                                         kAttnGroups * kAttnOutRank, kN, kT, xq, st);
-            } else {
-                kernels::native_quantize_q8_1(oa, xq, kAttnGroups * kAttnOutRank, kT, st);
-                kernels::native_mmvq(s.wo_b.type, s.wo_b.p, xq, attn_o, kAttnGroups * kAttnOutRank, kN, kT, st);
-            }
+            kernels::native_quantize_q8_1(oa, xq, kAttnGroups * kAttnOutRank, kT, st);
+            kernels::native_mmvq(s.wo_b.type, s.wo_b.p, xq, attn_o, kAttnGroups * kAttnOutRank, kN, kT, st);
         } else {
             AttnOutWeights ow{s.wo_a.p, s.wo_a.type, s.wo_b.p, s.wo_b.type};
             attn_out_q8(xq, ow, kT, xq, oa, attn_o, st);
@@ -132,27 +132,35 @@ void DsparkDrafter::Impl::run_body() {
         {
             const kernels::PdlScope pdl_sh(true, true);
             void* const sh_scr = s.is_fitq_exps ? sh_q1 : xq;
-            if (sh_g_fq) {
-                kernels::fitq_dense_gemm(s.sh_gate.type, s.sh_gate.fitq_hdr, s.sh_gate.p, normed, sh_g, kN, kFF, kT,
-                                         sh_scr, br_st);
-            }
-            if (sh_u_fq) {
-                kernels::fitq_dense_gemm(s.sh_up.type, s.sh_up.fitq_hdr, s.sh_up.p, normed, sh_u, kN, kFF, kT,
-                                         sh_scr, br_st);
-            }
-            if (!sh_g_fq && !sh_u_fq && s.sh_gate.type == 46 && s.sh_up.type == 46) {
-                kernels::native_mxfp8_mmvq_pair(s.sh_gate.p, s.sh_up.p, sh_q1, sh_g, sh_u, kN, kFF, kT, br_st);
+            if (sh_g_fq && sh_u_fq && sh_d_fq && s.sh_gate.type == s.sh_up.type && s.sh_gu_same_sign_in) {
+                kernels::fitq_dense_pair_swiglu_down(s.sh_gate.type, s.sh_gate.fitq_hdr, s.sh_gate.p,
+                                                     s.sh_up.fitq_hdr, s.sh_up.p,
+                                                     s.sh_down.type, s.sh_down.fitq_hdr, s.sh_down.p,
+                                                     normed, sh_g, sh_u, sh_out, kN, kFF, kT, 10.f,
+                                                     sh_scr, sh_q2, br_st);
             } else {
-                if (!sh_g_fq) kernels::native_mmvq(s.sh_gate.type, s.sh_gate.p, sh_q1, sh_g, kN, kFF, kT, br_st);
-                if (!sh_u_fq) kernels::native_mmvq(s.sh_up.type, s.sh_up.p, sh_q1, sh_u, kN, kFF, kT, br_st);
-            }
-            if (sh_d_fq) {
-                kernels::swiglu_clamped(sh_g, sh_u, 10.f, sh_h, kT, kFF, kFF, br_st);
-                kernels::fitq_dense_gemm(s.sh_down.type, s.sh_down.fitq_hdr, s.sh_down.p, sh_h, sh_out, kFF, kN, kT,
-                                         sh_q2, br_st);
-            } else {
-                kernels::swiglu_clamped_q8_1(sh_g, sh_u, 10.f, sh_q2, (int64_t) kT * kFF, br_st);
-                kernels::native_mmvq(s.sh_down.type, s.sh_down.p, sh_q2, sh_out, kFF, kN, kT, br_st);
+                if (sh_g_fq) {
+                    kernels::fitq_dense_gemm(s.sh_gate.type, s.sh_gate.fitq_hdr, s.sh_gate.p, normed, sh_g, kN, kFF, kT,
+                                             sh_scr, br_st);
+                }
+                if (sh_u_fq) {
+                    kernels::fitq_dense_gemm(s.sh_up.type, s.sh_up.fitq_hdr, s.sh_up.p, normed, sh_u, kN, kFF, kT,
+                                             sh_scr, br_st);
+                }
+                if (!sh_g_fq && !sh_u_fq && s.sh_gate.type == 46 && s.sh_up.type == 46) {
+                    kernels::native_mxfp8_mmvq_pair(s.sh_gate.p, s.sh_up.p, sh_q1, sh_g, sh_u, kN, kFF, kT, br_st);
+                } else {
+                    if (!sh_g_fq) kernels::native_mmvq(s.sh_gate.type, s.sh_gate.p, sh_q1, sh_g, kN, kFF, kT, br_st);
+                    if (!sh_u_fq) kernels::native_mmvq(s.sh_up.type, s.sh_up.p, sh_q1, sh_u, kN, kFF, kT, br_st);
+                }
+                if (sh_d_fq) {
+                    kernels::swiglu_clamped(sh_g, sh_u, 10.f, sh_h, kT, kFF, kFF, br_st);
+                    kernels::fitq_dense_gemm(s.sh_down.type, s.sh_down.fitq_hdr, s.sh_down.p, sh_h, sh_out, kFF, kN, kT,
+                                             sh_q2, br_st);
+                } else {
+                    kernels::swiglu_clamped_q8_1(sh_g, sh_u, 10.f, sh_q2, (int64_t) kT * kFF, br_st);
+                    kernels::native_mmvq(s.sh_down.type, s.sh_down.p, sh_q2, sh_out, kFF, kN, kT, br_st);
+                }
             }
         }
         after(br_st, st, ev_br[1]);
@@ -291,16 +299,16 @@ void DsparkDrafter::Impl::run_stage_post_ffn_batch(int S, int l) {
     const bool oa_fq = kernels::cpu::fitq_dense_supported(s.wo_a.type);
     const bool ob_fq = kernels::cpu::fitq_dense_supported(s.wo_b.type);
     const kernels::PdlScope pdl_post_attn(true, true);
-    if (oa_fq) {
+    if (oa_fq && ob_fq) {
+        kernels::fitq_dense_grouped_then_dense(s.wo_a.type, s.wo_a.fitq_hdr, s.wo_a.p,
+                                               s.wo_b.type, s.wo_b.fitq_hdr, s.wo_b.p,
+                                               attn, oa, attn_o, kAttnGroupIn, kAttnOutRank, kAttnGroups, kN,
+                                               rows, xq, st);
+    } else if (oa_fq) {
         kernels::fitq_dense_grouped_gemm(s.wo_a.type, s.wo_a.fitq_hdr, s.wo_a.p, attn, oa, kAttnGroupIn, kAttnOutRank,
                                          kAttnGroups, rows, xq, st);
-        if (ob_fq) {
-            kernels::fitq_dense_gemm(s.wo_b.type, s.wo_b.fitq_hdr, s.wo_b.p, oa, attn_o, kAttnGroups * kAttnOutRank,
-                                     kN, rows, xq, st);
-        } else {
-            kernels::native_quantize_q8_1(oa, xq, kAttnGroups * kAttnOutRank, rows, st);
-            kernels::native_mmvq(s.wo_b.type, s.wo_b.p, xq, attn_o, kAttnGroups * kAttnOutRank, kN, rows, st);
-        }
+        kernels::native_quantize_q8_1(oa, xq, kAttnGroups * kAttnOutRank, rows, st);
+        kernels::native_mmvq(s.wo_b.type, s.wo_b.p, xq, attn_o, kAttnGroups * kAttnOutRank, kN, rows, st);
     } else {
         AttnOutWeights ow{s.wo_a.p, s.wo_a.type, s.wo_b.p, s.wo_b.type};
         attn_out_q8(xq, ow, rows, xq, oa, attn_o, st);
@@ -334,27 +342,35 @@ void DsparkDrafter::Impl::run_stage_post_ffn_batch(int S, int l) {
     {
         const kernels::PdlScope pdl_sh(true, true);
         void* const sh_scr = s.is_fitq_exps ? sh_q1 : xq;
-        if (sh_g_fq) {
-            kernels::fitq_dense_gemm(s.sh_gate.type, s.sh_gate.fitq_hdr, s.sh_gate.p, normed, sh_g, kN, kFF, rows,
-                                     sh_scr, br_st);
-        }
-        if (sh_u_fq) {
-            kernels::fitq_dense_gemm(s.sh_up.type, s.sh_up.fitq_hdr, s.sh_up.p, normed, sh_u, kN, kFF, rows,
-                                     sh_scr, br_st);
-        }
-        if (!sh_g_fq && !sh_u_fq && s.sh_gate.type == 46 && s.sh_up.type == 46) {
-            kernels::native_mxfp8_mmvq_pair(s.sh_gate.p, s.sh_up.p, sh_q1, sh_g, sh_u, kN, kFF, rows, br_st);
+        if (sh_g_fq && sh_u_fq && sh_d_fq && s.sh_gate.type == s.sh_up.type && s.sh_gu_same_sign_in) {
+            kernels::fitq_dense_pair_swiglu_down(s.sh_gate.type, s.sh_gate.fitq_hdr, s.sh_gate.p,
+                                                 s.sh_up.fitq_hdr, s.sh_up.p,
+                                                 s.sh_down.type, s.sh_down.fitq_hdr, s.sh_down.p,
+                                                 normed, sh_g, sh_u, sh_out, kN, kFF, rows, 10.f,
+                                                 sh_scr, sh_q2, br_st);
         } else {
-            if (!sh_g_fq) kernels::native_mmvq(s.sh_gate.type, s.sh_gate.p, sh_q1, sh_g, kN, kFF, rows, br_st);
-            if (!sh_u_fq) kernels::native_mmvq(s.sh_up.type, s.sh_up.p, sh_q1, sh_u, kN, kFF, rows, br_st);
-        }
-        if (sh_d_fq) {
-            kernels::swiglu_clamped(sh_g, sh_u, 10.f, sh_h, rows, kFF, kFF, br_st);
-            kernels::fitq_dense_gemm(s.sh_down.type, s.sh_down.fitq_hdr, s.sh_down.p, sh_h, sh_out, kFF, kN, rows,
-                                     sh_q2, br_st);
-        } else {
-            kernels::swiglu_clamped_q8_1(sh_g, sh_u, 10.f, sh_q2, (int64_t) rows * kFF, br_st);
-            kernels::native_mmvq(s.sh_down.type, s.sh_down.p, sh_q2, sh_out, kFF, kN, rows, br_st);
+            if (sh_g_fq) {
+                kernels::fitq_dense_gemm(s.sh_gate.type, s.sh_gate.fitq_hdr, s.sh_gate.p, normed, sh_g, kN, kFF, rows,
+                                         sh_scr, br_st);
+            }
+            if (sh_u_fq) {
+                kernels::fitq_dense_gemm(s.sh_up.type, s.sh_up.fitq_hdr, s.sh_up.p, normed, sh_u, kN, kFF, rows,
+                                         sh_scr, br_st);
+            }
+            if (!sh_g_fq && !sh_u_fq && s.sh_gate.type == 46 && s.sh_up.type == 46) {
+                kernels::native_mxfp8_mmvq_pair(s.sh_gate.p, s.sh_up.p, sh_q1, sh_g, sh_u, kN, kFF, rows, br_st);
+            } else {
+                if (!sh_g_fq) kernels::native_mmvq(s.sh_gate.type, s.sh_gate.p, sh_q1, sh_g, kN, kFF, rows, br_st);
+                if (!sh_u_fq) kernels::native_mmvq(s.sh_up.type, s.sh_up.p, sh_q1, sh_u, kN, kFF, rows, br_st);
+            }
+            if (sh_d_fq) {
+                kernels::swiglu_clamped(sh_g, sh_u, 10.f, sh_h, rows, kFF, kFF, br_st);
+                kernels::fitq_dense_gemm(s.sh_down.type, s.sh_down.fitq_hdr, s.sh_down.p, sh_h, sh_out, kFF, kN, rows,
+                                         sh_q2, br_st);
+            } else {
+                kernels::swiglu_clamped_q8_1(sh_g, sh_u, 10.f, sh_q2, (int64_t) rows * kFF, br_st);
+                kernels::native_mmvq(s.sh_down.type, s.sh_down.p, sh_q2, sh_out, kFF, kN, rows, br_st);
+            }
         }
     }
     after(br_st, st, ev_br[1]);

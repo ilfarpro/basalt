@@ -406,6 +406,142 @@ bool check_experts_v8(int ne, int nf) {
     return ok;
 }
 
+bool check_pair_swiglu_down(int gu_type, int dn_type, int n_in, int n_ff, int rot_in, int rot_out, int T) {
+    uint64_t rng = 0xA1B2C3D4ULL ^ (uint64_t) gu_type * 37u ^ (uint64_t) dn_type * 101u ^ (uint64_t) (rot_in * 7 + T * 13);
+    auto g_blob = make_dense_blob(rng, gu_type, n_in, n_ff, 1, rot_in, rot_out);
+    auto u_blob = make_dense_blob(rng, gu_type, n_in, n_ff, 1, rot_in, rot_out);
+    // Copy g_blob's sign_in into u_blob (precondition of fitq_dense_pair_swiglu_down).
+    if (rot_in > 1) {
+        const size_t si_off = fitq_dense_sign_in_off(gu_type, n_in, n_ff);
+        const size_t si_bytes = fitq_sign_bytes(n_in);
+        std::memcpy(u_blob.data() + si_off, g_blob.data() + si_off, si_bytes);
+    }
+    auto d_blob = make_dense_blob(rng, dn_type, n_ff, n_in, 1, rot_in, rot_out);
+    FitqMatHeader gh{}, uh{}, dh{};
+    std::memcpy(&gh, g_blob.data(), sizeof(gh));
+    std::memcpy(&uh, u_blob.data(), sizeof(uh));
+    std::memcpy(&dh, d_blob.data(), sizeof(dh));
+    std::vector<float> x((size_t) T * n_in);
+    for (float& v : x) v = rand_f32(rng, 0.4f);
+
+    uint8_t *dg = nullptr, *du = nullptr, *dd = nullptr;
+    float *dx = nullptr, *dy_ref = nullptr, *dy_got = nullptr, *d_sg = nullptr, *d_su = nullptr, *d_h = nullptr;
+    void *d_s1 = nullptr, *d_s2 = nullptr;
+    ck(cudaMalloc(&dg, g_blob.size()), "pg");
+    ck(cudaMalloc(&du, u_blob.size()), "pu");
+    ck(cudaMalloc(&dd, d_blob.size()), "pd");
+    ck(cudaMalloc(&dx, x.size() * 4), "px");
+    ck(cudaMalloc(&dy_ref, (size_t) T * n_in * 4), "pyr");
+    ck(cudaMalloc(&dy_got, (size_t) T * n_in * 4), "pyg");
+    ck(cudaMalloc(&d_sg, (size_t) T * n_ff * 4), "psg");
+    ck(cudaMalloc(&d_su, (size_t) T * n_ff * 4), "psu");
+    ck(cudaMalloc(&d_h, (size_t) T * n_ff * 4), "ph");
+    ck(cudaMalloc(&d_s1, fitq_dense_scratch_bytes(n_in, T)), "ps1");
+    ck(cudaMalloc(&d_s2, fitq_dense_scratch_bytes(n_ff, T)), "ps2");
+    ck(cudaMemcpy(dg, g_blob.data(), g_blob.size(), cudaMemcpyHostToDevice), "cg");
+    ck(cudaMemcpy(du, u_blob.data(), u_blob.size(), cudaMemcpyHostToDevice), "cu");
+    ck(cudaMemcpy(dd, d_blob.data(), d_blob.size(), cudaMemcpyHostToDevice), "cd");
+    ck(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "cx");
+
+    // Reference: separate fitq_dense_gemm(g), fitq_dense_gemm(u), host swiglu_clamped(10.f), fitq_dense_gemm(d).
+    const float limit = 10.0f;
+    fitq_dense_gemm(gu_type, gh, dg, dx, d_sg, n_in, n_ff, T, d_s1, nullptr);
+    fitq_dense_gemm(gu_type, uh, du, dx, d_su, n_in, n_ff, T, d_s1, nullptr);
+    std::vector<float> hg((size_t) T * n_ff), hu((size_t) T * n_ff), hh((size_t) T * n_ff);
+    ck(cudaMemcpy(hg.data(), d_sg, hg.size() * 4, cudaMemcpyDeviceToHost), "chg");
+    ck(cudaMemcpy(hu.data(), d_su, hu.size() * 4, cudaMemcpyDeviceToHost), "chu");
+    for (size_t i = 0; i < hh.size(); ++i) {
+        const float g = std::min(hg[i], limit);
+        const float u = std::max(std::min(hu[i], limit), -limit);
+        hh[i] = (g / (1.0f + std::exp(-g))) * u;
+    }
+    ck(cudaMemcpy(d_h, hh.data(), hh.size() * 4, cudaMemcpyHostToDevice), "chh");
+    fitq_dense_gemm(dn_type, dh, dd, d_h, dy_ref, n_ff, n_in, T, d_s2, nullptr);
+
+    fitq_dense_pair_swiglu_down(gu_type, gh, dg, uh, du, dn_type, dh, dd, dx, d_sg, d_su, dy_got,
+                                n_in, n_ff, T, limit, d_s1, d_s2, nullptr);
+
+    std::vector<float> ref((size_t) T * n_in), got((size_t) T * n_in);
+    ck(cudaMemcpy(ref.data(), dy_ref, ref.size() * 4, cudaMemcpyDeviceToHost), "cyr");
+    ck(cudaMemcpy(got.data(), dy_got, got.size() * 4, cudaMemcpyDeviceToHost), "cyg");
+    const double err = rel_l2(got, ref);
+    bool ok = err < 1e-5;
+    if (T > 1 && T <= 8) {
+        const int r = T - 1;
+        std::vector<float> got1(n_in);
+        fitq_dense_pair_swiglu_down(gu_type, gh, dg, uh, du, dn_type, dh, dd,
+                                    dx + (size_t) r * n_in, d_sg, d_su, dy_got,
+                                    n_in, n_ff, 1, limit, d_s1, d_s2, nullptr);
+        ck(cudaMemcpy(got1.data(), dy_got, got1.size() * 4, cudaMemcpyDeviceToHost), "cyg1");
+        if (std::memcmp(got1.data(), got.data() + (size_t) r * n_in, (size_t) n_in * 4) != 0) {
+            std::printf("FAIL pair_swiglu_down bitwise invariance gu=%d dn=%d T=%d\n", gu_type, dn_type, T);
+            ok = false;
+        }
+    }
+    cudaFree(dg); cudaFree(du); cudaFree(dd); cudaFree(dx); cudaFree(dy_ref); cudaFree(dy_got);
+    cudaFree(d_sg); cudaFree(d_su); cudaFree(d_h); cudaFree(d_s1); cudaFree(d_s2);
+    std::printf("%s pair_swiglu_down (%d/%d %dx%d ri=%d ro=%d T=%d) rel=%.5e\n",
+                ok ? "PASS" : "FAIL", gu_type, dn_type, n_ff, n_in, rot_in, rot_out, T, err);
+    return ok;
+}
+
+bool check_grouped_then_dense(int a_type, int b_type, int group_in, int group_out, int n_groups, int final_out, int T) {
+    uint64_t rng = 0xD00DBEEF123ULL ^ (uint64_t) a_type * 19u ^ (uint64_t) b_type * 41u ^ (uint64_t) T * 7u;
+    const int total_in = n_groups * group_in;
+    const int total_mid = n_groups * group_out;
+    auto a_blob = make_dense_blob(rng, a_type, group_in, group_out, n_groups, 128, 128);
+    auto b_blob = make_dense_blob(rng, b_type, total_mid, final_out, 1, 128, 128);
+    FitqMatHeader ah{}, bh{};
+    std::memcpy(&ah, a_blob.data(), sizeof(ah));
+    std::memcpy(&bh, b_blob.data(), sizeof(bh));
+    std::vector<float> x((size_t) T * total_in);
+    for (float& v : x) v = rand_f32(rng, 0.4f);
+
+    uint8_t *da = nullptr, *db = nullptr;
+    float *dx = nullptr, *dmid = nullptr, *dy_ref = nullptr, *dy_got = nullptr;
+    void* d_scr = nullptr;
+    const size_t scr_b = std::max(fitq_dense_scratch_bytes(total_in, T), fitq_dense_scratch_bytes(total_mid, T));
+    ck(cudaMalloc(&da, a_blob.size()), "ga");
+    ck(cudaMalloc(&db, b_blob.size()), "gb");
+    ck(cudaMalloc(&dx, x.size() * 4), "gx");
+    ck(cudaMalloc(&dmid, (size_t) T * total_mid * 4), "gm");
+    ck(cudaMalloc(&dy_ref, (size_t) T * final_out * 4), "gyr");
+    ck(cudaMalloc(&dy_got, (size_t) T * final_out * 4), "gyg");
+    ck(cudaMalloc(&d_scr, scr_b), "gscr");
+    ck(cudaMemcpy(da, a_blob.data(), a_blob.size(), cudaMemcpyHostToDevice), "cga");
+    ck(cudaMemcpy(db, b_blob.data(), b_blob.size(), cudaMemcpyHostToDevice), "cgb");
+    ck(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "cgx");
+
+    fitq_dense_grouped_gemm(a_type, ah, da, dx, dmid, group_in, group_out, n_groups, T, d_scr, nullptr);
+    fitq_dense_gemm(b_type, bh, db, dmid, dy_ref, total_mid, final_out, T, d_scr, nullptr);
+
+    fitq_dense_grouped_then_dense(a_type, ah, da, b_type, bh, db, dx, dmid, dy_got,
+                                  group_in, group_out, n_groups, final_out, T, d_scr, nullptr);
+
+    std::vector<float> ref((size_t) T * final_out), got((size_t) T * final_out);
+    ck(cudaMemcpy(ref.data(), dy_ref, ref.size() * 4, cudaMemcpyDeviceToHost), "cgyr");
+    ck(cudaMemcpy(got.data(), dy_got, got.size() * 4, cudaMemcpyDeviceToHost), "cgyg");
+    const bool bitwise_eq = (std::memcmp(ref.data(), got.data(), ref.size() * 4) == 0);
+    const double err = rel_l2(got, ref);
+    bool ok = bitwise_eq;
+    if (T > 1 && T <= 8) {
+        const int r = T - 1;
+        std::vector<float> got1(final_out);
+        fitq_dense_grouped_then_dense(a_type, ah, da, b_type, bh, db,
+                                      dx + (size_t) r * total_in, dmid, dy_got,
+                                      group_in, group_out, n_groups, final_out, 1, d_scr, nullptr);
+        ck(cudaMemcpy(got1.data(), dy_got, got1.size() * 4, cudaMemcpyDeviceToHost), "cgyg1");
+        if (std::memcmp(got1.data(), got.data() + (size_t) r * final_out, (size_t) final_out * 4) != 0) {
+            std::printf("FAIL grouped_then_dense bitwise invariance T=%d\n", T);
+            ok = false;
+        }
+    }
+    cudaFree(da); cudaFree(db); cudaFree(dx); cudaFree(dmid); cudaFree(dy_ref); cudaFree(dy_got); cudaFree(d_scr);
+    std::printf("%s grouped_then_dense (%d->%d g=%d %dx%d->%d T=%d) bitwise=%d rel=%.5e\n",
+                ok ? "PASS" : "FAIL", a_type, b_type, n_groups, group_in, group_out, final_out, T, (int) bitwise_eq, err);
+    return ok;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -430,6 +566,14 @@ int main(int argc, char** argv) {
     ok = check_dense(kFitqPlain8, 256, 128, 1, 128, 128, true, 70) && ok;
     ok = check_dense(kFitqTypeBase + 10, 256, 128, 8, 128, 1, true, 5) && ok;
     ok = check_dense(kFitqTypeBase + 10, 256, 128, 8, 128, 1, true, 70) && ok;
+    ok = check_pair_swiglu_down(kFitqTypeBase + 10, kFitqTypeBase + 10, 1024, 256, 128, 128, 1) && ok;
+    ok = check_pair_swiglu_down(kFitqTypeBase + 10, kFitqTypeBase + 10, 1024, 256, 128, 128, 5) && ok;
+    ok = check_pair_swiglu_down(kFitqTypeBase + 10, kFitqTypeBase + 10, 1024, 256, 128, 128, 17) && ok;
+    ok = check_pair_swiglu_down(kFitqPlain8, kFitqPlain8, 1024, 256, 128, 128, 5) && ok;
+    ok = check_pair_swiglu_down(kFitqTypeBase + 10, kFitqTypeBase + 10, 1024, 256, 1, 1, 5) && ok;
+    ok = check_grouped_then_dense(kFitqPlain8, kFitqTypeBase + 14, 256, 128, 8, 256, 1) && ok;
+    ok = check_grouped_then_dense(kFitqPlain8, kFitqTypeBase + 14, 256, 128, 8, 256, 5) && ok;
+    ok = check_grouped_then_dense(kFitqPlain8, kFitqTypeBase + 14, 256, 128, 8, 256, 17) && ok;
     ok = check_experts_and_dequant(kFitqTypeBase + 4, kFitqTypeBase + 6, 256, 128) && ok;
     ok = check_experts_and_dequant(kFitqTypeBase + 10, kFitqTypeBase + 14, 256, 128) && ok;
     ok = check_experts_v8(256, 128) && ok;
