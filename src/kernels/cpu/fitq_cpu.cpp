@@ -112,7 +112,7 @@ void rows_scalar(int type, const uint8_t* w, const float* s_row, float unit, int
                 for (int t = 0; t < nt; ++t) acc[t] = std::fmaf((float) sum[t], a[t]->scale[b], acc[t]);
             }
             const float sc = s_row[r] * unit;
-            for (int t = 0; t < nt; ++t) out[t][r] = sc * (acc[t] - c_eff * a[t]->bias_term);
+            for (int t = 0; t < nt; ++t) out[t][r] = sc * std::fmaf(-c_eff, a[t]->bias_term, acc[t]);
         }
         return;
     }
@@ -141,7 +141,7 @@ void rows_scalar(int type, const uint8_t* w, const float* s_row, float unit, int
         for (int rr = 0; rr < 16; ++rr) {
             const int r = band * 16 + rr;
             const float sc = s_row[r] * unit;
-            for (int t = 0; t < nt; ++t) out[t][r] = sc * (acc[t][rr] - c_eff * a[t]->bias_term);
+            for (int t = 0; t < nt; ++t) out[t][r] = sc * std::fmaf(-c_eff, a[t]->bias_term, acc[t][rr]);
         }
     }
 }
