@@ -216,14 +216,12 @@ BASALT_FORCEINLINE __m256i decode_v8_group(const uint32_t* w, int wc, int g, int
 
 template<int Mode>
 BASALT_FORCEINLINE __m256i decode_v16_group(const uint32_t* w, int wc, int g, const GroupTab& gt) noexcept {
-    uint32_t win[4];
+    uint32_t win[8] = {};
     if (g == 0) {
         win[0] = w[wc - 1];
-        win[1] = w[0];
-        win[2] = w[1];
-        win[3] = (wc > 2) ? w[2] : 0u;
+        std::memcpy(win + 1, w, (size_t) std::min(7, wc - 1) * 4u);
     } else {
-        std::memcpy(win, w + gt.base, (size_t) std::min(4, wc - gt.base) * 4u);
+        std::memcpy(win, w + gt.base, (size_t) std::min(8, wc - gt.base) * 4u);
     }
     const __m128i sh = _mm_setr_epi32(0, 2, 4, 6);
     const __m128i m3 = _mm_set1_epi32(0x03030303u);
