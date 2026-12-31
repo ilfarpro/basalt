@@ -46,12 +46,35 @@ __device__ __forceinline__ void decode_a_pair(const uint32_t* w_kt0, int lane,
     }
 }
 
-__device__ __forceinline__ void load_plain8_a_pair(const uint8_t* w_band, int n_in, int k0, int gid, int tid,
-                                                   uint32_t (&a)[4]) {
-    a[0] = __ldg(reinterpret_cast<const uint32_t*>(w_band + (size_t) gid * n_in + k0 + tid * 4)) ^ 0x80808080u;
-    a[1] = __ldg(reinterpret_cast<const uint32_t*>(w_band + (size_t) (gid + 8) * n_in + k0 + tid * 4)) ^ 0x80808080u;
-    a[2] = __ldg(reinterpret_cast<const uint32_t*>(w_band + (size_t) gid * n_in + k0 + 16 + tid * 4)) ^ 0x80808080u;
-    a[3] = __ldg(reinterpret_cast<const uint32_t*>(w_band + (size_t) (gid + 8) * n_in + k0 + 16 + tid * 4)) ^ 0x80808080u;
+struct Plain8WarpSmem {
+    alignas(16) uint4 q[16][8];
+};
+
+__device__ __forceinline__ void load_plain8_block128_swizzled(const uint8_t* w_band, int n_in, int kblk,
+                                                              Plain8WarpSmem& sm, int lane) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int idx = i * 32 + lane;
+        const int row = idx >> 3;
+        const int vec = idx & 7;
+        uint4 v = __ldg(reinterpret_cast<const uint4*>(w_band + (size_t) row * (size_t) n_in + kblk) + vec);
+        v.x ^= 0x80808080u;
+        v.y ^= 0x80808080u;
+        v.z ^= 0x80808080u;
+        v.w ^= 0x80808080u;
+        sm.q[row][vec ^ (row & 7)] = v;
+    }
+    __syncwarp();
+}
+
+__device__ __forceinline__ void load_plain8_a_pair_smem(const Plain8WarpSmem& sm, int p, int gid, int tid,
+                                                        uint32_t (&a)[4]) {
+    const int v0 = p * 2, v1 = p * 2 + 1;
+    const int s = gid & 7;
+    a[0] = reinterpret_cast<const uint32_t*>(&sm.q[gid][v0 ^ s])[tid];
+    a[1] = reinterpret_cast<const uint32_t*>(&sm.q[gid + 8][v0 ^ s])[tid];
+    a[2] = reinterpret_cast<const uint32_t*>(&sm.q[gid][v1 ^ s])[tid];
+    a[3] = reinterpret_cast<const uint32_t*>(&sm.q[gid + 8][v1 ^ s])[tid];
 }
 
 __device__ __forceinline__ void write_band_epilogue(const float* s_row_band, float unit, float c_eff,
@@ -202,7 +225,8 @@ __device__ __forceinline__ void fitq_band_ws_warp(const uint32_t* w_band, const 
 __device__ __forceinline__ void plain8_band_ksplit_cta(const uint8_t* w_band, const float* s_row_band,
                                                        const int8_t* a_base, const float* sc_base, int n_in,
                                                        int act_stride_k, int t0, int n_tok, float* y_base, int ld_y,
-                                                       int r_base, KSplitRedSmem& red, int warp, int lane) {
+                                                       int r_base, KSplitRedSmem& red, Plain8WarpSmem& sm, int warp,
+                                                       int lane) {
     const int n_blocks = n_in / kHad;
     const int n_sc_blocks = act_stride_k / kHad;
     const int gid = lane >> 2, tid = lane & 3;
@@ -212,11 +236,12 @@ __device__ __forceinline__ void plain8_band_ksplit_cta(const uint8_t* w_band, co
     for (int blk = warp; blk < n_blocks; blk += kRowsWarps) {
         int32_t isum[4] = {0, 0, 0, 0};
         const int kblk = blk * kHad;
+        load_plain8_block128_swizzled(w_band, n_in, kblk, sm, lane);
 #pragma unroll
         for (int p = 0; p < 4; ++p) {
             const int k0 = kblk + p * 32;
             uint32_t af[4];
-            load_plain8_a_pair(w_band, n_in, k0, gid, tid, af);
+            load_plain8_a_pair_smem(sm, p, gid, tid, af);
             uint32_t bx0 = 0u, bx1 = 0u;
             if (tok_ok) {
                 const int8_t* ar = a_base + (size_t) (t0 + gid) * (size_t) act_stride_k + k0;
@@ -225,6 +250,7 @@ __device__ __forceinline__ void plain8_band_ksplit_cta(const uint8_t* w_band, co
             }
             mma_s8_m16n8k32(isum, af, bx0, bx1);
         }
+        __syncwarp();
         const float s0 = (tid * 2 + 0 < valid_tok) ? sc_base[(size_t) (t0 + tid * 2 + 0) * (size_t) n_sc_blocks + blk] : 0.0f;
         const float s1 = (tid * 2 + 1 < valid_tok) ? sc_base[(size_t) (t0 + tid * 2 + 1) * (size_t) n_sc_blocks + blk] : 0.0f;
         acc[0] = fmaf((float) isum[0], s0, acc[0]);
@@ -250,7 +276,7 @@ template <int NT>
 __device__ __forceinline__ void plain8_band_ws_warp(const uint8_t* w_band, const float* s_row_band,
                                                     const int8_t* a_base, const float* sc_base, int n_in,
                                                     int act_stride_k, int t_base, int n_tok_total, float* y_base,
-                                                    int ld_y, int r_base, int lane) {
+                                                    int ld_y, int r_base, Plain8WarpSmem& sm, int lane) {
     const int n_blocks = n_in / kHad;
     const int n_sc_blocks = act_stride_k / kHad;
     const int gid = lane >> 2, tid = lane & 3;
@@ -266,11 +292,12 @@ __device__ __forceinline__ void plain8_band_ws_warp(const uint8_t* w_band, const
 #pragma unroll
         for (int nt = 0; nt < NT; ++nt) isum[nt][0] = isum[nt][1] = isum[nt][2] = isum[nt][3] = 0;
         const int kblk = blk * kHad;
+        load_plain8_block128_swizzled(w_band, n_in, kblk, sm, lane);
 #pragma unroll
         for (int p = 0; p < 4; ++p) {
             const int k0 = kblk + p * 32;
             uint32_t af[4];
-            load_plain8_a_pair(w_band, n_in, k0, gid, tid, af);
+            load_plain8_a_pair_smem(sm, p, gid, tid, af);
 #pragma unroll
             for (int nt = 0; nt < NT; ++nt) {
                 uint32_t bx0 = 0u, bx1 = 0u;
@@ -282,6 +309,7 @@ __device__ __forceinline__ void plain8_band_ws_warp(const uint8_t* w_band, const
                 mma_s8_m16n8k32(isum[nt], af, bx0, bx1);
             }
         }
+        __syncwarp();
 #pragma unroll
         for (int nt = 0; nt < NT; ++nt) {
             const int t0 = t_base + nt * 8;
@@ -379,7 +407,7 @@ __device__ __forceinline__ void fitq_dense_ws_stage(unsigned bx, unsigned by, un
 }
 
 __device__ __forceinline__ void plain8_dense_decode_stage(unsigned bx, unsigned by, unsigned tx, KSplitRedSmem& red,
-                                                          FitqDenseRowsArgs a) {
+                                                          Plain8WarpSmem& sm, FitqDenseRowsArgs a) {
     pdl_wait();
     const int warp = (int) (tx >> 5), lane = (int) (tx & 31);
     const int t0 = (int) by * 8;
@@ -391,11 +419,12 @@ __device__ __forceinline__ void plain8_dense_decode_stage(unsigned bx, unsigned 
                            a.act.a + (size_t) grp * (size_t) a.n_in,
                            a.act.scale + (size_t) (grp * a.n_in / kHad),
                            a.n_in, a.act_stride_k, t0, a.T - t0, a.y, a.n_groups * a.n_out,
-                           grp * a.n_out + band_in_g * 16, red, warp, lane);
+                           grp * a.n_out + band_in_g * 16, red, sm, warp, lane);
 }
 
 template <int NT>
-__device__ __forceinline__ void plain8_dense_ws_stage(unsigned bx, unsigned by, unsigned tx, FitqDenseRowsArgs a) {
+__device__ __forceinline__ void plain8_dense_ws_stage(unsigned bx, unsigned by, unsigned tx, Plain8WarpSmem& sm,
+                                                      FitqDenseRowsArgs a) {
     pdl_wait();
     const int warp = (int) (tx >> 5), lane = (int) (tx & 31);
     const int t_base = (int) by * (8 * NT);
@@ -407,7 +436,7 @@ __device__ __forceinline__ void plain8_dense_ws_stage(unsigned bx, unsigned by, 
                             a.act.a + (size_t) grp * (size_t) a.n_in,
                             a.act.scale + (size_t) (grp * a.n_in / kHad),
                             a.n_in, a.act_stride_k, t_base, a.T - t_base, a.y, a.n_groups * a.n_out,
-                            grp * a.n_out + band_in_g * 16, lane);
+                            grp * a.n_out + band_in_g * 16, sm, lane);
 }
 
 }  // namespace basalt::kernels::fitq_dev

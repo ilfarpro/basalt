@@ -31,12 +31,14 @@ __global__ void __launch_bounds__(kRowsWarps * 32) fitq_dense_hi_ws_kernel(FitqD
 
 __global__ void __launch_bounds__(kRowsWarps * 32) fitq_plain8_dec_kernel(FitqDenseRowsArgs a) {
     __shared__ KSplitRedSmem red;
-    fitq_dev::plain8_dense_decode_stage(blockIdx.x, blockIdx.y, threadIdx.x, red, a);
+    __shared__ fitq_dev::Plain8WarpSmem sm[kRowsWarps];
+    fitq_dev::plain8_dense_decode_stage(blockIdx.x, blockIdx.y, threadIdx.x, red, sm[threadIdx.x >> 5], a);
 }
 
 template <int NT>
 __global__ void __launch_bounds__(kRowsWarps * 32) fitq_plain8_ws_kernel(FitqDenseRowsArgs a) {
-    fitq_dev::plain8_dense_ws_stage<NT>(blockIdx.x, blockIdx.y, threadIdx.x, a);
+    __shared__ fitq_dev::Plain8WarpSmem sm[kRowsWarps];
+    fitq_dev::plain8_dense_ws_stage<NT>(blockIdx.x, blockIdx.y, threadIdx.x, sm[threadIdx.x >> 5], a);
 }
 
 template <int CodeIdx>
