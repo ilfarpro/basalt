@@ -19,6 +19,7 @@ __device__ __forceinline__ void quant_a8_block128(float* sm, int tx, int8_t* dst
     if ((tx & 31) == 0) red4[tx >> 5] = v;
     __syncthreads();
     float amax = fmaxf(fmaxf(red4[0], red4[1]), fmaxf(red4[2], red4[3]));
+    __syncthreads();
     if (amax < 1e-8f) amax = 1e-8f;
     const float s_inv = 127.0f / amax;
     const float sc = amax / 127.0f;

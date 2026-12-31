@@ -142,6 +142,7 @@ __device__ __forceinline__ void hadamard128_smem(float* sm, int tx) {
     __syncthreads();
     const float b64 = sm[tx ^ 64];
     v = (tx & 64) ? (b64 - v) : (v + b64);
+    __syncthreads();
     sm[tx] = v * 0.08838834764831844f;   // 1.0f / sqrtf(128.0f)
     __syncthreads();
 }
