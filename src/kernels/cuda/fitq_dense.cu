@@ -78,8 +78,8 @@ __global__ void __launch_bounds__(kHad) fitq_dense_out_kernel(float* __restrict_
     yr[tx] = sm[tx] * (sign_out ? fitq_dev::sign_mul_dev(sign_out, off + tx) : 1.0f);
 }
 
-void run_dense_gemm(int type, const void* blob, const float* x, float* y, int64_t group_in, int64_t group_out,
-                    int n_groups, int T, void* scratch, void* stream) {
+void run_dense_gemm(int type, const cpu::FitqMatHeader& hdr, const void* blob, const float* x, float* y,
+                    int64_t group_in, int64_t group_out, int n_groups, int T, void* scratch, void* stream) {
     if (T <= 0 || n_groups <= 0) return;
     if (!cpu::fitq_dense_supported(type) || group_in <= 0 || group_out <= 0 ||
         group_in % kHad != 0 || group_out % 16 != 0 || T > 65535) {
@@ -87,8 +87,6 @@ void run_dense_gemm(int type, const void* blob, const float* x, float* y, int64_
                            type, (long long) group_in, (long long) group_out, n_groups, T);
         std::exit(1);
     }
-    cpu::FitqMatHeader hdr{};
-    std::memcpy(&hdr, blob, sizeof(hdr));
     if (hdr.magic != cpu::kFitqMatMagic) {
         basalt::log::error("basalt", "fitq_dense_gemm: bad magic 0x%08x", hdr.magic);
         std::exit(1);
@@ -156,14 +154,14 @@ size_t fitq_dense_scratch_bytes(int64_t max_k, int max_rows) {
            al256(r * nb * sizeof(int32_t)) + al256(r * 8u * sizeof(float));
 }
 
-void fitq_dense_gemm(int type, const void* blob, const float* x, float* y, int64_t n_in, int64_t n_out, int T,
-                     void* scratch, void* stream) {
-    run_dense_gemm(type, blob, x, y, n_in, n_out, 1, T, scratch, stream);
+void fitq_dense_gemm(int type, const cpu::FitqMatHeader& hdr, const void* blob, const float* x, float* y,
+                     int64_t n_in, int64_t n_out, int T, void* scratch, void* stream) {
+    run_dense_gemm(type, hdr, blob, x, y, n_in, n_out, 1, T, scratch, stream);
 }
 
-void fitq_dense_grouped_gemm(int type, const void* blob, const float* x, float* y, int64_t group_in, int64_t group_out,
-                             int n_groups, int T, void* scratch, void* stream) {
-    run_dense_gemm(type, blob, x, y, group_in, group_out, n_groups, T, scratch, stream);
+void fitq_dense_grouped_gemm(int type, const cpu::FitqMatHeader& hdr, const void* blob, const float* x, float* y,
+                             int64_t group_in, int64_t group_out, int n_groups, int T, void* scratch, void* stream) {
+    run_dense_gemm(type, hdr, blob, x, y, group_in, group_out, n_groups, T, scratch, stream);
 }
 
 }  // namespace basalt::kernels

@@ -117,6 +117,12 @@ inline constexpr size_t fitq_matrix_bytes(int type, int64_t n_in, int64_t n_out)
     if (!fitq_supported(type)) return 0;
     return (size_t) (n_out / 16) * (size_t) (n_in / 16) * (size_t) kFitqCodes[type - kFitqTypeBase].W * 4u;
 }
+/// Exact average bytes per row of a packed matrix (for n_in % 64 == 0) or plain8 matrix.
+inline constexpr size_t fitq_row_bytes(int type, int64_t n_in) noexcept {
+    if (type == kFitqPlain8) return n_in > 0 ? (size_t) n_in : 0u;
+    if (!fitq_supported(type) || n_in <= 0 || n_in % 64 != 0) return 0u;
+    return ((size_t) n_in / 64u) * (size_t) kFitqCodes[type - kFitqTypeBase].W;
+}
 /// Bytes of one packedrow Engram row of 256 values: 2B F16 scale + 4*W bytes of streams.
 inline constexpr size_t fitq_engram_row_bytes(int row_type) noexcept {
     if (!fitq_row_supported(row_type)) return 0;

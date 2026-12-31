@@ -175,9 +175,9 @@ NativeExpertLayout fitq_expert_layout(int gu_type, int d_type, int64_t n_embd, i
     L.d_type = d_type;
     L.n_embd = n_embd;
     L.n_ff = n_ff;
-    L.gu_row = cpu::fitq_matrix_bytes(gu_type, n_embd, 1);
+    L.gu_row = cpu::fitq_row_bytes(gu_type, n_embd);
     L.up_row = L.gu_row;
-    L.d_row = cpu::fitq_matrix_bytes(d_type, n_ff, 1);
+    L.d_row = cpu::fitq_row_bytes(d_type, n_ff);
     L.up_off = cpu::fitq_matrix_bytes(gu_type, n_embd, n_ff);
     L.down_off = 2 * L.up_off;
     L.bytes = L.down_off + cpu::fitq_matrix_bytes(d_type, n_ff, n_embd) + cpu::fitq_expert_tail_bytes(n_embd, n_ff);

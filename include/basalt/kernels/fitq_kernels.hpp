@@ -7,6 +7,7 @@
 #pragma once
 
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/cpu/fitq_cpu.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -60,13 +61,14 @@ void fitq_dequant_down_f16_multi(const NativeExpertLayout& L, const void* const*
 size_t fitq_dense_scratch_bytes(int64_t max_k, int max_rows);
 
 /// y[t * n_out + r] = (W * x[t])_r for `T >= 1` rows (x, y contiguous FP32). Handles rot_in/rot_out in {1, 128}.
-void fitq_dense_gemm(int type, const void* blob, const float* x, float* y, int64_t n_in, int64_t n_out, int T,
-                     void* scratch, void* stream);
+/// `hdr` is the host copy of the 32-byte FitqMatHeader at the start of `blob` (device pointer).
+void fitq_dense_gemm(int type, const cpu::FitqMatHeader& hdr, const void* blob, const float* x, float* y,
+                     int64_t n_in, int64_t n_out, int T, void* scratch, void* stream);
 
 /// Block-diagonal grouped dense FITQ 2.0 projection (DeepSeek-V4.1 wo_a: n_groups=8, group_in=4096, group_out=1024).
-/// `x` is [T][n_groups * group_in], `y` is [T][n_groups * group_out].
-void fitq_dense_grouped_gemm(int type, const void* blob, const float* x, float* y, int64_t group_in, int64_t group_out,
-                             int n_groups, int T, void* scratch, void* stream);
+/// `x` is [T][n_groups * group_in], `y` is [T][n_groups * group_out]. `hdr` is host-side.
+void fitq_dense_grouped_gemm(int type, const cpu::FitqMatHeader& hdr, const void* blob, const float* x, float* y,
+                             int64_t group_in, int64_t group_out, int n_groups, int T, void* scratch, void* stream);
 
 /// Internal dense/expert launchers split across fitq_rows_lo.cu (codes 0..7) and fitq_rows_hi.cu (codes 8..14 + plain8).
 struct FitqActBuf {
