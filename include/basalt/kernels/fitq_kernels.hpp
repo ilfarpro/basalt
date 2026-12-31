@@ -65,7 +65,7 @@ size_t fitq_dense_scratch_bytes(int64_t max_k, int max_rows);
 void fitq_dense_gemm(int type, const cpu::FitqMatHeader& hdr, const void* blob, const float* x, float* y,
                      int64_t n_in, int64_t n_out, int T, void* scratch, void* stream);
 
-/// Block-diagonal grouped dense FITQ 2.0 projection (DeepSeek-V4.1 wo_a: n_groups=8, group_in=4096, group_out=1024).
+/// Block-diagonal grouped dense FITQ 2.0 projection (e.g. n_groups=8, group_in=4096, group_out=1024).
 /// `x` is [T][n_groups * group_in], `y` is [T][n_groups * group_out]. `hdr` is host-side.
 void fitq_dense_grouped_gemm(int type, const cpu::FitqMatHeader& hdr, const void* blob, const float* x, float* y,
                              int64_t group_in, int64_t group_out, int n_groups, int T, void* scratch, void* stream);

@@ -49,7 +49,8 @@ bool Session::engram_rows_of(size_t k, int T, std::string& err) {
         t = {};
     }
     for (int r = 0; r < en.hash.n_cols() * T; ++r)
-        engram_row_f32(en.type, en.row_values, eraw_[k].data() + (size_t) r * en.row_bytes, erow_h_[k] + (size_t) r * 256);
+        engram_row_f32(en.type, en.row_values, eraw_[k].data() + (size_t) r * en.row_bytes,
+                       erow_h_[k] + (size_t) r * 256, en.fitq_unit);
     return true;
 }
 

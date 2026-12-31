@@ -1,5 +1,6 @@
 // src/models/deepseek41/prefill_ffn.cpp - PrefillFfnImpl setup, the routed and shared experts' main path and the dense matvec.
 #include "models/deepseek41/prefill_ffn_internal.hpp"
+#include "basalt/kernels/fitq_kernels.hpp"
 
 #include <algorithm>
 #include <iterator>
@@ -51,7 +52,7 @@ PrefillFfnImpl::~PrefillFfnImpl() {
 }
 
 bool PrefillFfnImpl::iq_layer(const ExpertLayer& el) const {
-    return has_iq_ && prefillp::iq_prefill_allowed(m_.cards(), layer_is_exl3(el), el.has_per_expert()) &&
+    return has_iq_ && prefillp::iq_prefill_allowed(m_.cards(), layer_is_trellis(el), el.has_per_expert()) &&
            basalt::prefill::iq::supported(el.gu_type, el.d_type, g_.n_embd, g_.n_ff_exp, g_.n_expert);
 }
 
@@ -104,7 +105,7 @@ bool PrefillFfnImpl::init(std::string& err) {
     all_stq_ = !m_.pack().experts.empty();
     for (size_t il = 0; il < m_.pack().experts.size(); ++il) {
         const ExpertLayer& e = m_.pack().experts[il];
-        if (layer_is_exl3(e)) {
+        if (layer_is_trellis(e)) {
             has_stq_ = true;
             continue;
         }
@@ -159,12 +160,16 @@ bool PrefillFfnImpl::init(std::string& err) {
         int64_t lo = 0, hi = std::min<int64_t>((int64_t) E, 65535);
         while (lo < hi) {
             const int64_t mid = (lo + hi + 1) / 2;
-            if (kernels::exl3_expert_scratch_bytes(mid, g_.n_embd, g_.n_ff_exp) <= gu_bytes) lo = mid;
+            const size_t need = std::max(kernels::exl3_expert_scratch_bytes(mid, g_.n_embd, g_.n_ff_exp),
+                                         kernels::fitq_expert_scratch_bytes(mid, g_.n_embd, g_.n_ff_exp));
+            if (need <= gu_bytes) lo = mid;
             else hi = mid - 1;
         }
         stq_v8_max_rows_ = lo;
+        const size_t fused_scr_bytes = std::max(kernels::exl3_expert_scratch_bytes(kStqFusedRows, g_.n_embd, g_.n_ff_exp),
+                                                kernels::fitq_expert_scratch_bytes(kStqFusedRows, g_.n_embd, g_.n_ff_exp));
         ok = ok && dev(tok_all_, E * 4) &&
-             dev(stq_fused_scr_, kernels::exl3_expert_scratch_bytes(kStqFusedRows, g_.n_embd, g_.n_ff_exp)) &&
+             dev(stq_fused_scr_, fused_scr_bytes) &&
              dev(stq_fused_plan_, 2 * (size_t) g_.n_expert * sizeof(StqFusedPlan)) &&
              pin(h_fused_plan_, 2 * (size_t) g_.n_expert * sizeof(StqFusedPlan)) &&
              dev(stq_v8_plan_, 2 * stq_v8_plan_words_ * sizeof(uint32_t)) &&
@@ -214,7 +219,7 @@ bool PrefillFfnImpl::init(std::string& err) {
         if (std::find(v.begin(), v.end(), std::make_pair(t, rows)) == v.end()) v.emplace_back(t, rows);
     };
     for (const ExpertLayer& e : m_.pack().experts) {
-        if (layer_is_exl3(e)) continue;
+        if (layer_is_trellis(e)) continue;
         add(routed, e.gu_type, 2 * (int64_t) g_.n_ff_exp);
         add(routed, e.d_type, g_.n_embd);
         if (!iq_layer(e)) {
@@ -240,7 +245,7 @@ bool PrefillFfnImpl::init(std::string& err) {
     if (has_stq_ && tier_ && tier_->peer()) {
         uint64_t max_blob = 0;
         for (const ExpertLayer& e : m_.pack().experts) {
-            if (!layer_is_exl3(e)) continue;
+            if (!layer_is_trellis(e)) continue;
             for (int i = 0; i < g_.n_expert; ++i) max_blob = std::max<uint64_t>(max_blob, e.blob_size(i));
         }
         stq_peers_.resize(tier_->peers().size());
@@ -382,7 +387,7 @@ bool PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* str
         !stage_ok(cudaEventRecord(ids_ev_out_, ids_st_), err)) return false;
     ids_staged_layer_ = il;
     ids_staged_tokens_ = T;
-    if (x && has_stq_ && x_f16_ && T >= 64 && layer_is_exl3(m_.pack().experts[(size_t) il]) &&
+    if (x && has_stq_ && x_f16_ && T >= 64 && layer_is_trellis(m_.pack().experts[(size_t) il]) &&
         stq_peer_for(il - tier_lo_) != nullptr) {
         cast_f32_to_f16(x, x_f16_, (int64_t) T * (int64_t) g_.n_embd, st);
         if (!stage_ok(cudaEventRecord(x_f16_ev_, st), err)) return false;
@@ -440,13 +445,13 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         tier_ = ops_->expert_tier(terr);
         if (!tier_ && !terr.empty()) basalt::log::warn("basalt deepseek41", "prefill reads experts from the file (%s)", terr.c_str());
     }
-    if (!layer_is_exl3(el) && il == tier_lo_ && !ahead_primed_) {
+    if (!layer_is_trellis(el) && il == tier_lo_ && !ahead_primed_) {
         if (!stage_ok(stop_prefetch(), err)) return false;
         ahead_ = false;
         if (!has_stq_ && tier_ && (int64_t) T * K >= prefillp::kAheadPairs && !chunk_all_vram_iq(T))
             ahead_ = start_ahead();
     }
-    if (!layer_is_exl3(el) && !ahead_ && all_vram_iq(il, T)) {
+    if (!layer_is_trellis(el) && !ahead_ && all_vram_iq(il, T)) {
         ahead_primed_ = false;
         const kernels::NativeExpertLayout L = kernels::native_expert_layout(el.gu_type, el.d_type, g_.n_embd, g_.n_ff_exp);
         if (L.bytes != el.blob_bytes) {
@@ -489,7 +494,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     }
     const int buf = il & 1;
     if (!stage_ok(cudaEventSynchronize(h_done_[buf]), err)) return false;
-    if (layer_is_exl3(el)) {
+    if (layer_is_trellis(el)) {
         ahead_primed_ = false;
         if (m_.cards() > 1 && (run_layers_ <= 0 || il == tier_lo_ + run_layers_ - 1) && !wait_cpu_rows(err))
             return false;

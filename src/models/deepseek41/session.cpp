@@ -205,12 +205,16 @@ bool Session::init_card(int card, std::string& err) {
         for (size_t k = 0; ok && k < en.layers.size(); ++k) {   // a segment's Engram rows at a time (at most W)
             float* kv = nullptr;
             uint8_t* q = nullptr;
-            ok = w->buf(kv, 5 * n * W) && w->buf(q, kernels::native_q8_1_bytes((int) cols, W));
+            ok = w->buf(kv, 5 * n * W) &&
+                 w->buf(q, std::max(kernels::native_q8_1_bytes((int) cols, W),
+                                    kernels::fitq_dense_scratch_bytes((int64_t) cols, W)));
             w->ekv.push_back(kv);
             w->eq8.push_back(q);
         }
         uint8_t* q8 = nullptr;
-        ok = ok && w->buf(q8, std::max<size_t>(kernels::native_q8_1_bytes((int) std::max<size_t>(cols, n), B), 1 << 16));
+        const int64_t max_k = (int64_t) std::max<size_t>(cols, n);
+        ok = ok && w->buf(q8, std::max<size_t>({kernels::native_q8_1_bytes((int) max_k, B),
+                                                kernels::fitq_dense_scratch_bytes(max_k, B), 1 << 16}));
         w->q8 = q8;
         if (!ok) {
             err = "out of device memory for the window rows";

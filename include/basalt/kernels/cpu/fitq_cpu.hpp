@@ -135,7 +135,7 @@ struct FitqMatHeader {
     uint16_t rot_in;     // 1 or 128
     uint16_t rot_out;    // 1 or 128
     uint32_t unit_bits;  // IEEE-754 float bits of unit (1.0f for plain8)
-    uint32_t groups;     // 1 for normal linear; 8 for DeepSeek-V4.1 wo_a
+    uint32_t groups;     // 1 for normal linear; >1 for block-diagonal grouped output projections
     uint32_t n_out;      // total output rows
     uint32_t n_in;       // input width per group
     uint32_t reserved[2];

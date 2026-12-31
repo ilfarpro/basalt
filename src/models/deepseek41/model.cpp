@@ -23,6 +23,9 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/q6k_vhead.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/kernels/cpu/fitq_cpu.hpp"
+#include "basalt/kernels/fitq_kernels.hpp"
+#include "basalt/kernels/f16_bits.hpp"
 #include "basalt/platform/memory.hpp"
 #include "models/deepseek41/attn_batch.hpp"
 #include "models/deepseek41/context_policy.hpp"
@@ -138,6 +141,14 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
         d.type = t.type;
         d.bytes = t.bytes;
         d.shape = t.shape;
+        if (kernels::cpu::fitq_dense_supported(t.type)) {
+            if (t.bytes < sizeof(kernels::cpu::FitqMatHeader) ||
+                !platform::pread_all(embd_fd_, &d.fitq_hdr, sizeof(d.fitq_hdr), t.offset) ||
+                d.fitq_hdr.magic != kernels::cpu::kFitqMatMagic) {
+                err = "deepseek41: invalid FITQ2 header in " + name;
+                return false;
+            }
+        }
         // Keep BF16 routers natively in BF16 and narrow verified exact-BF16 F32 routers via Bf16High.
         const bool narrow_router = t.type == 0 && router_bf16_.count(name) != 0;
         if (narrow_router) {
@@ -296,7 +307,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
         return type == GGML_TYPE_IQ1_S || type == GGML_TYPE_IQ1_M || type == GGML_TYPE_IQ2_XXS ||
                type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S;
     };
-    const bool all_stq = !pack_.experts.empty() && std::all_of(pack_.experts.begin(), pack_.experts.end(), layer_is_exl3);
+    const bool all_stq = !pack_.experts.empty() && std::all_of(pack_.experts.begin(), pack_.experts.end(), layer_is_trellis);
     s.fetch_spill_hits = gpus_.cards.size() <= 1 && (all_stq || std::all_of(s.layers.begin(), s.layers.end(), [&](const auto& layer) {
         return layer.expert_gu_type.empty() && compact_iq(layer.gu_type) && compact_iq(layer.d_type);
     }));
@@ -326,7 +337,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     bool has_stq_layer = false;
     uint64_t max_stq_blob = 0;
     auto is_stq_type = [](int t) {
-        return kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t);
+        return is_trellis_type(t);
     };
     for (const auto& tl : s.layers) {
         bool layer_stq = is_stq_type(tl.gu_type) || is_stq_type(tl.d_type);
@@ -407,7 +418,7 @@ prefillp::Dims DsModel::prompt_dims() const {
     d.engram_row_bytes = (uint64_t) pack_.engram.hash.n_cols() * pack_.engram.row_bytes;
     bool has_stq = false;
     auto is_stq_or_exl3 = [](int t) {
-        return basalt::kernels::cpu::exl3_supported(t) || basalt::kernels::cpu::stq_pair_supported(t);
+        return is_trellis_type(t);
     };
     for (const ExpertLayer& e : pack_.experts) {
         d.expert_blob_bytes = std::max<uint64_t>(d.expert_blob_bytes, e.blob_bytes);
@@ -422,7 +433,7 @@ prefillp::Dims DsModel::prompt_dims() const {
         // double-buffered FP16 gate/up [2*n_ff, n_embd] + down [n_embd, n_ff] + 32 MiB cuBLAS room
         d.stq_dq_bytes = 2ull * (3ull * (uint64_t) g.n_embd * (uint64_t) g.n_ff_exp * 2ull) + (32ull << 20);
     }
-    d.native_experts = pack_.experts.empty() || !std::all_of(pack_.experts.begin(), pack_.experts.end(), layer_is_exl3);
+    d.native_experts = pack_.experts.empty() || !std::all_of(pack_.experts.begin(), pack_.experts.end(), layer_is_trellis);
     d.attn_fixed_bytes = attn_batch_fixed_bytes(cache_format_, g.adapter_rank);
     d.attn_token_bytes = attn_batch_token_bytes();
     return d;
@@ -493,8 +504,9 @@ const DevTensor* DsModel::tensor(const std::string& name) const {
 
 bool DsModel::embedding_row(int32_t token, float* out, std::string& err) const {
     const TensorRef* t = pack_.find("token_embd.weight");
-    if (!t || (t->type != 14 && t->type != 13 && t->type != 8 && t->type != 30) || t->shape.size() != 2) {
-        err = "token_embd.weight is missing or not Q5_K, Q6_K, Q8_0 or BF16";
+    if (!t || (t->type != 14 && t->type != 13 && t->type != 8 && t->type != 30 && t->type != kernels::cpu::kFitqInt8Row) ||
+        t->shape.size() != 2) {
+        err = "token_embd.weight is missing or not Q5_K, Q6_K, Q8_0, BF16 or FITQ2 int8row";
         return false;
     }
     const uint64_t n_embd = t->shape[0];
@@ -502,15 +514,21 @@ bool DsModel::embedding_row(int32_t token, float* out, std::string& err) const {
         err = "token id out of range";
         return false;
     }
+    const bool int8row = t->type == kernels::cpu::kFitqInt8Row;
     const bool q8 = t->type == 8, bf16 = t->type == 30;
     const uint64_t q5_block = 176;
-    const uint64_t row_bytes = bf16 ? n_embd * 2 : q8 ? n_embd / 32 * 34 : n_embd / 256 * (t->type == 13 ? q5_block : 210);
+    const uint64_t row_bytes = int8row ? (2u + n_embd) : bf16 ? n_embd * 2 : q8 ? n_embd / 32 * 34 : n_embd / 256 * (t->type == 13 ? q5_block : 210);
     std::vector<uint8_t> row(row_bytes);
     if (!platform::pread_all(embd_fd_, row.data(), row_bytes, t->offset + (uint64_t) token * row_bytes)) {
         err = "cannot read the embedding row";
         return false;
     }
-    if (bf16) {
+    if (int8row) {
+        uint16_t hbits = 0;
+        std::memcpy(&hbits, row.data(), 2);
+        const float sc = kernels::f32_from_f16(hbits);
+        for (uint64_t i = 0; i < n_embd; ++i) out[i] = sc * (float) ((int) row[2 + i] - 128);
+    } else if (bf16) {
         for (uint64_t i = 0; i < n_embd; ++i) {
             const uint32_t bits = (uint32_t) (row[2 * i] | (uint32_t) row[2 * i + 1] << 8) << 16;
             std::memcpy(out + i, &bits, 4);
@@ -577,9 +595,12 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     desc_.context_length = g.context_length;
     // the grouped kernels take every layer's routed pair (and every per-expert pair in a v8 pack): refuse unsupported at load
     auto check_pair = [&](int l, int gu_t, int d_t, uint64_t want_bytes, int expert_idx) -> bool {
+        const bool fitq = basalt::kernels::cpu::fitq_supported(gu_t) || basalt::kernels::cpu::fitq_supported(d_t);
         const bool exl3 = basalt::kernels::cpu::exl3_supported(gu_t) || basalt::kernels::cpu::stq_pair_supported(gu_t);
-        if (!(exl3 ? basalt::kernels::exl3_expert_supported(gu_t, d_t, g.n_embd, g.n_ff_exp)
-                   : basalt::kernels::native_expert_supported(gu_t, d_t, g.n_embd, g.n_ff_exp))) {
+        const bool ok_pair = fitq ? basalt::kernels::fitq_expert_supported(gu_t, d_t, g.n_embd, g.n_ff_exp)
+                                  : (exl3 ? basalt::kernels::exl3_expert_supported(gu_t, d_t, g.n_embd, g.n_ff_exp)
+                                          : basalt::kernels::native_expert_supported(gu_t, d_t, g.n_embd, g.n_ff_exp));
+        if (!ok_pair) {
             err = "layer " + std::to_string(l) +
                   (expert_idx >= 0 ? (" expert " + std::to_string(expert_idx)) : "") +
                   ": no grouped expert kernels for gate/up " +
