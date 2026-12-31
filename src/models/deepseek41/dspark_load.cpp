@@ -419,7 +419,7 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
     const size_t sh_q2_bytes = std::max<size_t>(kernels::native_q8_1_bytes(kFF, cap_rows),
                                                 any_fitq_dense ? kernels::fitq_dense_scratch_bytes(kFF, cap_rows) : size_t(0));
     ok = ok && alloc(&xq, xq_bytes) && alloc(&xq2, xq2_bytes) &&
-         (!any_fitq_dense || alloc(&br_xq, kernels::fitq_dense_scratch_bytes(kN, cap_rows))) &&
+         (!any_fitq_dense || alloc(&br_xq, kernels::fitq_dense_scratch_bytes(kN, (int) Rows))) &&
          alloc(&sh_q1, sh_q1_bytes) &&
          alloc(&sh_q2, sh_q2_bytes) &&
          alloc(&moe_hq, kernels::native_q8_1_bytes(cap_rows * kUsed * kFF, 1)) &&
