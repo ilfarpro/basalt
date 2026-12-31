@@ -7,7 +7,9 @@
 #include "basalt/kernels/cuda_launch.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
+#include "basalt/kernels/fitq_kernels.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/cpu/fitq_cpu.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/mxfp4_scale.hpp"
@@ -241,6 +243,11 @@ inline bool exl3_family(int type) { return cpu::exl3_supported(type) || cpu::stq
 
 NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, float swiglu_limit,
                                         int up_type) {
+    if (cpu::fitq_supported(gu_type) && cpu::fitq_supported(d_type)) {
+        NativeExpertLayout L = fitq_expert_layout(gu_type, d_type, n_embd, n_ff);
+        L.swiglu_limit = swiglu_limit;
+        return L;
+    }
     if (exl3_family(gu_type)) {   // exl3_expert_supported, not native_expert_supported, covers these types
         NativeExpertLayout L = exl3_expert_layout(gu_type, d_type, n_embd, n_ff);
         L.swiglu_limit = swiglu_limit;   // the grouped launcher refuses a limit
