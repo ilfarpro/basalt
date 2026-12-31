@@ -111,7 +111,7 @@ public:
         }
         const int64_t q8_max_k = (int64_t) std::max<size_t>(cols, n);
         const size_t q8 = std::max<size_t>({kernels::native_q8_1_bytes((int) q8_max_k, 8),
-                                            kernels::fitq_dense_scratch_bytes(q8_max_k, 8), 1 << 16});
+                                            kernels::fitq_dense_scratch_bytes(q8_max_k, 256), 1 << 16});
         host_ = &m_.prompt_host();
         for (int c = 0; c < nc_; ++c) {
             core::OnDevice here(dev_[c]);
@@ -667,8 +667,9 @@ private:
                     const int count = std::min(stripe, T - t);
                     float* input = cd.rows_all + (size_t) t * in;
                     if (!(cd.ffn && cd.ffn->dense_rows(kvw->ptr, kvw->type, (int) (5 * n), in, input, count, cd.kv_dev, st))) {
-                        for (int t0 = 0; t0 < count; t0 += 8) {
-                            const int nc = std::min(8, count - t0);
+                        const int step = kernels::cpu::fitq_dense_supported(kvw->type) ? 256 : 8;
+                        for (int t0 = 0; t0 < count; t0 += step) {
+                            const int nc = std::min(step, count - t0);
                             dense_f32(*kvw, input + (size_t) t0 * in, cd.q8, cd.kv_dev + (size_t) t0 * 5 * n, in,
                                       (int) (5 * n), nc, st);
                         }

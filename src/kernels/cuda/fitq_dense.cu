@@ -2,6 +2,7 @@
 #include "fitq_act.cuh"
 #include "basalt/kernels/fitq_kernels.hpp"
 #include "basalt/kernels/cpu/fitq_cpu.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/log.hpp"
 
 #include <cuda_runtime.h>
@@ -31,6 +32,7 @@ __global__ void __launch_bounds__(kHad) fitq_dense_in_kernel(const float* __rest
                                                              float* __restrict__ out_scale,
                                                              int32_t* __restrict__ out_sum,
                                                              int n_in, int n_groups) {
+    pdl_wait();
     __shared__ float sm[kHad];
     __shared__ float red4[4];
     const int t = (int) blockIdx.y;
@@ -45,21 +47,7 @@ __global__ void __launch_bounds__(kHad) fitq_dense_in_kernel(const float* __rest
                                   out_a + (size_t) t * (size_t) total_in + (size_t) grp * (size_t) n_in,
                                   out_scale + (size_t) t * (size_t) total_blocks + (size_t) grp * (size_t) blocks_per_grp,
                                   out_sum + (size_t) t * (size_t) total_blocks + (size_t) grp * (size_t) blocks_per_grp);
-}
-
-// Lays out bias as [n_groups][T] matching fitq_dense_rows_stage.
-// Grid: ((T + 127) / 128, n_groups), 128 threads.
-__global__ void __launch_bounds__(128) fitq_dense_bias_kernel(const float* __restrict__ scales,
-                                                              const int32_t* __restrict__ sums,
-                                                              float* __restrict__ out_bias,
-                                                              int blocks_per_grp, int n_groups, int T) {
-    const int t = (int) blockIdx.x * 128 + (int) threadIdx.x;
-    if (t >= T) return;
-    const int grp = (int) blockIdx.y;
-    const int total_blocks = n_groups * blocks_per_grp;
-    const size_t off = (size_t) t * (size_t) total_blocks + (size_t) grp * (size_t) blocks_per_grp;
-    fitq_dev::fitq_bias_reduce_stage(scales + off, sums + off, blocks_per_grp,
-                                     out_bias + (size_t) grp * (size_t) T + (size_t) t);
+    pdl_launch_dependents();
 }
 
 // In-place output unrotation for rot_out == 128: y[t][r] = sign_out[r] * H_128(y[t])[r].
@@ -67,6 +55,7 @@ __global__ void __launch_bounds__(128) fitq_dense_bias_kernel(const float* __res
 __global__ void __launch_bounds__(kHad) fitq_dense_out_kernel(float* __restrict__ y,
                                                               const uint32_t* __restrict__ sign_out,
                                                               int n_out, int ld_y) {
+    pdl_wait();
     __shared__ float sm[kHad];
     const int t = (int) blockIdx.y;
     const int off = (int) blockIdx.x * kHad;
@@ -76,6 +65,7 @@ __global__ void __launch_bounds__(kHad) fitq_dense_out_kernel(float* __restrict_
     __syncthreads();
     fitq_dev::hadamard128_smem(sm, tx);
     yr[tx] = sm[tx] * (sign_out ? fitq_dev::sign_mul_dev(sign_out, off + tx) : 1.0f);
+    pdl_launch_dependents();
 }
 
 void run_dense_gemm(int type, const cpu::FitqMatHeader& hdr, const void* blob, const float* x, float* y,
@@ -114,17 +104,11 @@ void run_dense_gemm(int type, const cpu::FitqMatHeader& hdr, const void* blob, c
     p += al256(rows * (size_t) total_in);
     act.scale = (float*) p;
     p += al256(rows * (size_t) total_blocks * sizeof(float));
-    int32_t* sum_a = (int32_t*) p;
-    p += al256(rows * (size_t) total_blocks * sizeof(int32_t));
-    act.bias = (float*) p;
+    act.sum_a = (int32_t*) p;
 
     cudaStream_t s = (cudaStream_t) stream;
-    fitq_dense_in_kernel<<<dim3((unsigned) total_blocks, (unsigned) T), kHad, 0, s>>>(
-        x, sign_in, hdr.rot_in > 1, act.a, act.scale, sum_a, (int) group_in, n_groups);
-    if (type != cpu::kFitqPlain8) {
-        fitq_dense_bias_kernel<<<dim3((unsigned) ((T + 127) / 128), (unsigned) n_groups), 128, 0, s>>>(
-            act.scale, sum_a, act.bias, blocks_per_grp, n_groups, T);
-    }
+    launch_pdl(fitq_dense_in_kernel, dim3((unsigned) total_blocks, (unsigned) T), dim3(kHad), 0, s,
+               x, sign_in, hdr.rot_in > 1, act.a, act.scale, act.sum_a, (int) group_in, n_groups);
 
     FitqDenseRowsArgs a{w, s_row, unit, act, y, (int) group_in, (int) group_out, n_groups, T, (int) total_in};
     if (!fitq_launch_dense_lo(type, a, stream) && !fitq_launch_dense_hi(type, a, stream)) {
@@ -137,8 +121,8 @@ void run_dense_gemm(int type, const cpu::FitqMatHeader& hdr, const void* blob, c
                                hdr.rot_out, (long long) total_out);
             std::exit(1);
         }
-        fitq_dense_out_kernel<<<dim3((unsigned) (total_out / kHad), (unsigned) T), kHad, 0, s>>>(
-            y, sign_out, (int) total_out, (int) total_out);
+        launch_pdl(fitq_dense_out_kernel, dim3((unsigned) (total_out / kHad), (unsigned) T), dim3(kHad), 0, s,
+                   y, sign_out, (int) total_out, (int) total_out);
     }
     check_cuda("fitq_dense_gemm");
 }
@@ -149,9 +133,7 @@ size_t fitq_dense_scratch_bytes(int64_t max_k, int max_rows) {
     if (max_k <= 0 || max_rows <= 0) return 0;
     const size_t r = (size_t) max_rows;
     const size_t nb = (size_t) ((max_k + kHad - 1) / kHad);
-    // Reserve worst-case bias room for grouped matrices (up to 8 groups per row).
-    return al256(r * (size_t) max_k) + al256(r * nb * sizeof(float)) +
-           al256(r * nb * sizeof(int32_t)) + al256(r * 8u * sizeof(float));
+    return al256(r * (size_t) max_k) + al256(r * nb * sizeof(float)) + al256(r * nb * sizeof(int32_t));
 }
 
 void fitq_dense_gemm(int type, const cpu::FitqMatHeader& hdr, const void* blob, const float* x, float* y,

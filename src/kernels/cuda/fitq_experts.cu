@@ -2,6 +2,7 @@
 #include "fitq_act.cuh"
 #include "basalt/kernels/fitq_kernels.hpp"
 #include "basalt/kernels/cpu/fitq_cpu.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/log.hpp"
 
 #include <cuda_runtime.h>
@@ -40,6 +41,7 @@ __global__ void __launch_bounds__(kHad) fitq_in_kernel(const unsigned long long*
                                                        size_t vec_off,
                                                        const uint32_t* __restrict__ grp_vec_off,
                                                        int n_embd, int n_ff) {
+    pdl_wait();
     __shared__ float sm[kHad];
     __shared__ float red4[4];
     const int e = (int) blockIdx.y;
@@ -55,17 +57,7 @@ __global__ void __launch_bounds__(kHad) fitq_in_kernel(const unsigned long long*
                                   sm, red4, out_a + (size_t) e * (size_t) n_embd,
                                   out_scale + (size_t) e * (size_t) n_blocks,
                                   out_sum + (size_t) e * (size_t) n_blocks);
-}
-
-// Grid: ((cap_entries + 127) / 128), 128 threads.
-__global__ void __launch_bounds__(128) fitq_bias_kernel(const float* __restrict__ scales,
-                                                        const int32_t* __restrict__ sums,
-                                                        float* __restrict__ out_bias,
-                                                        int n_blocks, int64_t cap_entries) {
-    const int64_t e = (int64_t) blockIdx.x * 128 + (int64_t) threadIdx.x;
-    if (e >= cap_entries) return;
-    fitq_dev::fitq_bias_reduce_stage(scales + (size_t) e * (size_t) n_blocks,
-                                     sums + (size_t) e * (size_t) n_blocks, n_blocks, out_bias + e);
+    pdl_launch_dependents();
 }
 
 // Unrotate gate & up, apply SwiGLU (optional clamp/softcap), rotate with dn_sign_in, quantize A8.
@@ -81,6 +73,7 @@ __global__ void __launch_bounds__(kHad) fitq_mid_kernel(const unsigned long long
                                                         const uint32_t* __restrict__ grp_vec_off,
                                                         int n_embd, int n_ff, int64_t cap_entries,
                                                         float swiglu_limit, float gate_softcap, float up_softcap) {
+    pdl_wait();
     __shared__ float sm_g[kHad];
     __shared__ float sm_u[kHad];
     __shared__ float red4[4];
@@ -103,13 +96,14 @@ __global__ void __launch_bounds__(kHad) fitq_mid_kernel(const unsigned long long
     fitq_dev::hadamard128_smem(sm_u, tx);
     const float gv = sm_g[tx] * fitq_dev::sign_mul_dev(tl.gu_sign_out, off + tx);
     const float uv = sm_u[tx] * fitq_dev::sign_mul_dev(tl.gu_sign_out, n_ff + off + tx);
-    const float h = fitq_dev::fitq_swiglu_dev(gv, uv, swiglu_limit, gate_softcap, up_softcap);
-    sm_g[tx] = h * fitq_dev::sign_mul_dev(tl.dn_sign_in, off + tx);
+    sm_g[tx] = fitq_dev::fitq_swiglu_dev(gv, uv, swiglu_limit, gate_softcap, up_softcap) *
+               fitq_dev::sign_mul_dev(tl.dn_sign_in, off + tx);
     __syncthreads();
     fitq_dev::hadamard128_smem(sm_g, tx);
     fitq_dev::quant_a8_block128(sm_g, tx, out_a + (size_t) e * (size_t) n_ff + off,
                                 out_scale + (size_t) e * (size_t) n_blocks + blk,
                                 out_sum + (size_t) e * (size_t) n_blocks + blk, red4);
+    pdl_launch_dependents();
 }
 
 // Unrotate down inner product and write out[ent_dst[e]].
@@ -123,6 +117,7 @@ __global__ void __launch_bounds__(kHad) fitq_out_kernel(const unsigned long long
                                                         size_t vec_off,
                                                         const uint32_t* __restrict__ grp_vec_off,
                                                         int n_embd, int n_ff) {
+    pdl_wait();
     __shared__ float sm[kHad];
     const int e = (int) blockIdx.y;
     const int g = fitq_dev::group_of_entry(grp_start, *n_groups, e);
@@ -136,26 +131,19 @@ __global__ void __launch_bounds__(kHad) fitq_out_kernel(const unsigned long long
     sm[tx] = dn[(size_t) e * (size_t) n_embd + off + tx];
     __syncthreads();
     fitq_dev::hadamard128_smem(sm, tx);
-    const int dst = ent_dst[e];
-    out[(size_t) dst * (size_t) n_embd + off + tx] = sm[tx] * fitq_dev::sign_mul_dev(tl.dn_sign_out, off + tx);
+    out[(size_t) ent_dst[e] * (size_t) n_embd + off + tx] = sm[tx] * fitq_dev::sign_mul_dev(tl.dn_sign_out, off + tx);
+    pdl_launch_dependents();
 }
 
-struct ActAlloc {
-    FitqActBuf buf;
-    int32_t* sum_a;
-};
-
-ActAlloc alloc_act(uint8_t*& p, size_t rows, int n) {
-    ActAlloc r{};
+FitqActBuf alloc_act(uint8_t*& p, size_t rows, int n) {
+    FitqActBuf r{};
     const size_t nb = (size_t) (n / kHad);
-    r.buf.a = (int8_t*) p;
+    r.a = (int8_t*) p;
     p += al256(rows * (size_t) n);
-    r.buf.scale = (float*) p;
+    r.scale = (float*) p;
     p += al256(rows * nb * sizeof(float));
     r.sum_a = (int32_t*) p;
     p += al256(rows * nb * sizeof(int32_t));
-    r.buf.bias = (float*) p;
-    p += al256(rows * sizeof(float));
     return r;
 }
 
@@ -188,8 +176,7 @@ size_t fitq_expert_scratch_bytes(int64_t cap_entries, int64_t n_embd, int64_t n_
     const size_t c = (size_t) cap_entries;
     auto act_sz = [&](int64_t n) {
         const size_t nb = (size_t) (n / kHad);
-        return al256(c * (size_t) n) + al256(c * nb * sizeof(float)) +
-               al256(c * nb * sizeof(int32_t)) + al256(c * sizeof(float));
+        return al256(c * (size_t) n) + al256(c * nb * sizeof(float)) + al256(c * nb * sizeof(int32_t));
     };
     return act_sz(n_embd) + al256(2 * c * (size_t) n_ff * sizeof(float)) +
            act_sz(n_ff) + al256(c * (size_t) n_embd * sizeof(float));
@@ -210,35 +197,31 @@ void fitq_expert_grouped(const NativeExpertLayout& L, const unsigned long long* 
     const int ne = (int) L.n_embd, nf = (int) L.n_ff;
     const size_t c = (size_t) cap_entries;
     uint8_t* p = (uint8_t*) scratch;
-    const ActAlloc xa = alloc_act(p, c, ne);
+    const FitqActBuf xa = alloc_act(p, c, ne);
     float* gu = (float*) p;
     p += al256(2 * c * (size_t) nf * sizeof(float));
-    const ActAlloc ha = alloc_act(p, c, nf);
+    const FitqActBuf ha = alloc_act(p, c, nf);
     float* dn = (float*) p;
     const size_t vec_off = L.bytes - cpu::fitq_expert_tail_bytes(ne, nf);
     const int gy = (int) ((grid_groups <= 0 || grid_groups > cap_groups) ? cap_groups : grid_groups);
 
-    fitq_in_kernel<<<dim3((unsigned) (ne / kHad), (unsigned) cap_entries), kHad, 0, s>>>(
-        grp_ptr, grp_start, n_groups, ent_tok, x, xa.buf.a, xa.buf.scale, xa.sum_a, vec_off, nullptr, ne, nf);
-    fitq_bias_kernel<<<(unsigned) ((cap_entries + 127) / 128), 128, 0, s>>>(
-        xa.buf.scale, xa.sum_a, xa.buf.bias, ne / kHad, cap_entries);
+    launch_pdl(fitq_in_kernel, dim3((unsigned) (ne / kHad), (unsigned) cap_entries), dim3(kHad), 0, s,
+               grp_ptr, grp_start, n_groups, ent_tok, x, xa.a, xa.scale, xa.sum_a, vec_off, nullptr, ne, nf);
 
     FitqExpertRowsArgs gu_a{grp_ptr, grp_start, n_groups, nullptr, nullptr, nullptr,
-                            xa.buf, gu, 0, L.up_off, vec_off, 2, ne, nf, ne, nf, cap_entries, gy};
+                            xa, gu, 0, L.up_off, vec_off, 2, ne, nf, ne, nf, cap_entries, gy};
     launch_expert_rows(L.gu_type, gu_a, stream);
 
-    fitq_mid_kernel<<<dim3((unsigned) (nf / kHad), (unsigned) cap_entries), kHad, 0, s>>>(
-        grp_ptr, grp_start, n_groups, gu, ha.buf.a, ha.buf.scale, ha.sum_a, vec_off, nullptr, ne, nf, cap_entries,
-        swiglu_limit, gate_softcap, up_softcap);
-    fitq_bias_kernel<<<(unsigned) ((cap_entries + 127) / 128), 128, 0, s>>>(
-        ha.buf.scale, ha.sum_a, ha.buf.bias, nf / kHad, cap_entries);
+    launch_pdl(fitq_mid_kernel, dim3((unsigned) (nf / kHad), (unsigned) cap_entries), dim3(kHad), 0, s,
+               grp_ptr, grp_start, n_groups, gu, ha.a, ha.scale, ha.sum_a, vec_off, nullptr, ne, nf, cap_entries,
+               swiglu_limit, gate_softcap, up_softcap);
 
     FitqExpertRowsArgs dn_a{grp_ptr, grp_start, n_groups, nullptr, nullptr, nullptr,
-                            ha.buf, dn, L.down_off, 0, vec_off, 1, ne, nf, nf, ne, cap_entries, gy};
+                            ha, dn, L.down_off, 0, vec_off, 1, ne, nf, nf, ne, cap_entries, gy};
     launch_expert_rows(L.d_type, dn_a, stream);
 
-    fitq_out_kernel<<<dim3((unsigned) (ne / kHad), (unsigned) cap_entries), kHad, 0, s>>>(
-        grp_ptr, grp_start, n_groups, ent_dst, dn, out, vec_off, nullptr, ne, nf);
+    launch_pdl(fitq_out_kernel, dim3((unsigned) (ne / kHad), (unsigned) cap_entries), dim3(kHad), 0, s,
+               grp_ptr, grp_start, n_groups, ent_dst, dn, out, vec_off, nullptr, ne, nf);
     check_cuda("fitq_expert_grouped");
 }
 
@@ -259,41 +242,37 @@ void fitq_expert_grouped_v8(int64_t n_embd, int64_t n_ff, const unsigned long lo
     const int ne = (int) n_embd, nf = (int) n_ff;
     const size_t c = (size_t) cap_entries;
     uint8_t* p = (uint8_t*) scratch;
-    const ActAlloc xa = alloc_act(p, c, ne);
+    const FitqActBuf xa = alloc_act(p, c, ne);
     float* gu = (float*) p;
     p += al256(2 * c * (size_t) nf * sizeof(float));
-    const ActAlloc ha = alloc_act(p, c, nf);
+    const FitqActBuf ha = alloc_act(p, c, nf);
     float* dn = (float*) p;
 
-    fitq_in_kernel<<<dim3((unsigned) (ne / kHad), (unsigned) cap_entries), kHad, 0, s>>>(
-        grp_ptr, grp_start, n_groups, ent_tok, x, xa.buf.a, xa.buf.scale, xa.sum_a, 0, grp_vec_off, ne, nf);
-    fitq_bias_kernel<<<(unsigned) ((cap_entries + 127) / 128), 128, 0, s>>>(
-        xa.buf.scale, xa.sum_a, xa.buf.bias, ne / kHad, cap_entries);
+    launch_pdl(fitq_in_kernel, dim3((unsigned) (ne / kHad), (unsigned) cap_entries), dim3(kHad), 0, s,
+               grp_ptr, grp_start, n_groups, ent_tok, x, xa.a, xa.scale, xa.sum_a, 0, grp_vec_off, ne, nf);
 
     for (int bi = 0; bi < n_gu_buckets; ++bi) {
         const FitqRateBucket& b = gu_buckets[bi];
         if (b.count <= 0) continue;
         FitqExpertRowsArgs gu_a{grp_ptr, grp_start, n_groups, gu_grp_idx + b.off, grp_vec_off, nullptr,
-                                xa.buf, gu, 0, b.up_off, 0, 2, ne, nf, ne, nf, cap_entries, b.count};
+                                xa, gu, 0, b.up_off, 0, 2, ne, nf, ne, nf, cap_entries, b.count};
         launch_expert_rows(b.type, gu_a, stream);
     }
 
-    fitq_mid_kernel<<<dim3((unsigned) (nf / kHad), (unsigned) cap_entries), kHad, 0, s>>>(
-        grp_ptr, grp_start, n_groups, gu, ha.buf.a, ha.buf.scale, ha.sum_a, 0, grp_vec_off, ne, nf, cap_entries,
-        swiglu_limit, gate_softcap, up_softcap);
-    fitq_bias_kernel<<<(unsigned) ((cap_entries + 127) / 128), 128, 0, s>>>(
-        ha.buf.scale, ha.sum_a, ha.buf.bias, nf / kHad, cap_entries);
+    launch_pdl(fitq_mid_kernel, dim3((unsigned) (nf / kHad), (unsigned) cap_entries), dim3(kHad), 0, s,
+               grp_ptr, grp_start, n_groups, gu, ha.a, ha.scale, ha.sum_a, 0, grp_vec_off, ne, nf, cap_entries,
+               swiglu_limit, gate_softcap, up_softcap);
 
     for (int bi = 0; bi < n_d_buckets; ++bi) {
         const FitqRateBucket& b = d_buckets[bi];
         if (b.count <= 0) continue;
         FitqExpertRowsArgs dn_a{grp_ptr, grp_start, n_groups, d_grp_idx + b.off, grp_vec_off, grp_down_off,
-                                ha.buf, dn, 0, 0, 0, 1, ne, nf, nf, ne, cap_entries, b.count};
+                                ha, dn, 0, 0, 0, 1, ne, nf, nf, ne, cap_entries, b.count};
         launch_expert_rows(b.type, dn_a, stream);
     }
 
-    fitq_out_kernel<<<dim3((unsigned) (ne / kHad), (unsigned) cap_entries), kHad, 0, s>>>(
-        grp_ptr, grp_start, n_groups, ent_dst, dn, out, 0, grp_vec_off, ne, nf);
+    launch_pdl(fitq_out_kernel, dim3((unsigned) (ne / kHad), (unsigned) cap_entries), dim3(kHad), 0, s,
+               grp_ptr, grp_start, n_groups, ent_dst, dn, out, 0, grp_vec_off, ne, nf);
     check_cuda("fitq_expert_grouped_v8");
 }
 

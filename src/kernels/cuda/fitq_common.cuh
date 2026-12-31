@@ -119,29 +119,30 @@ __device__ __forceinline__ float warp_max(float v) {
     return v;
 }
 
-__device__ __forceinline__ float warp_sum_f(float v) {
-#pragma unroll
-    for (int m = 16; m; m >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, m);
-    return v;
-}
-
 __device__ __forceinline__ int32_t warp_sum_i(int32_t v) {
 #pragma unroll
     for (int m = 16; m; m >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, m);
     return v;
 }
 
-// In-place normalized Sylvester Hadamard-128 in shared memory (128 threads, exact order matching CPU).
+// In-place normalized Sylvester Hadamard-128: warp shuffles for len 1..16, only 2 __syncthreads() for len 32/64.
 __device__ __forceinline__ void hadamard128_smem(float* sm, int tx) {
+    float v = sm[tx];
 #pragma unroll
-    for (int len = 1; len < kHad; len <<= 1) {
-        const float a = sm[tx];
-        const float b = sm[tx ^ len];
-        __syncthreads();
-        sm[tx] = (tx & len) ? (b - a) : (a + b);
-        __syncthreads();
+    for (int len = 1; len < 32; len <<= 1) {
+        const float b = __shfl_xor_sync(0xFFFFFFFFu, v, len);
+        v = (tx & len) ? (b - v) : (v + b);
     }
-    sm[tx] *= 0.08838834764831844f;   // 1.0f / sqrtf(128.0f)
+    sm[tx] = v;
+    __syncthreads();
+    const float b32 = sm[tx ^ 32];
+    v = (tx & 32) ? (b32 - v) : (v + b32);
+    __syncthreads();
+    sm[tx] = v;
+    __syncthreads();
+    const float b64 = sm[tx ^ 64];
+    v = (tx & 64) ? (b64 - v) : (v + b64);
+    sm[tx] = v * 0.08838834764831844f;   // 1.0f / sqrtf(128.0f)
     __syncthreads();
 }
 
@@ -153,66 +154,129 @@ __device__ __forceinline__ void mma_s8_m16n8k32(int32_t (&d)[4], const uint32_t 
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
-template <int CodeIdx>
-__device__ __forceinline__ uint32_t extract_fine_step(const uint32_t* pw, int t) {
-    using T = FitqTraits<CodeIdx>;
-    if constexpr (T::f_bits == 0) {
-        return 0u;
-    } else if constexpr (T::f_bits == 1) {
-        return (pw[t >> 3] >> (t & 7)) & 0x01010101u;
-    } else if constexpr (T::f_bits == 2) {
-        return (pw[t >> 2] >> (2 * (t & 3))) & 0x03030303u;
-    } else if constexpr (T::f_bits == 4) {
-        return (pw[t >> 1] >> (4 * (t & 1))) & 0x0F0F0F0Fu;
-    } else {
-        const int g = t >> 3, s = t & 7;
-        const uint32_t u0 = pw[3 * g + 0], u1 = pw[3 * g + 1], u2 = pw[3 * g + 2];
-        switch (s) {
-            case 0: return u0 & 0x07070707u;
-            case 1: return (u0 >> 3) & 0x07070707u;
-            case 2: return u1 & 0x07070707u;
-            case 3: return (u1 >> 3) & 0x07070707u;
-            case 4: return u2 & 0x07070707u;
-            case 5: return (u2 >> 3) & 0x07070707u;
-            case 6: return ((u0 >> 6) & 0x03030303u) | ((u1 >> 4) & 0x04040404u);
-            default: return ((u1 >> 7) & 0x01010101u) | ((u2 >> 5) & 0x06060606u);
-        }
-    }
+__device__ __forceinline__ uint32_t q2_dev(uint32_t x) {
+    return (x & 0x0F0F0F0Fu) + ((x >> 4) & 0x0F0F0F0Fu);
 }
 
-// One step t -> V unsigned bytes written at dst[t * V .. (t + 1) * V).
+// Per-lane precomputed indices for register-only warp-shuffle V=4 decoding (steps lane and lane+32).
 template <int CodeIdx>
-__device__ __forceinline__ uint32_t extract_state_ring(const uint32_t* w, int t) {
-    using T = FitqTraits<CodeIdx>;
-    constexpr uint32_t l_mask = (T::L == 32) ? 0xFFFFFFFFu : ((1u << T::L) - 1u);
-    int s0 = (t + 1) * T::kS_c - T::L;
-    if (s0 < 0) s0 += T::B;
-    const int wi = s0 >> 5;
-    const int off = s0 & 31;
-    const uint32_t hi = w[wi];
-    const uint32_t lo = w[(wi + 1 < T::wc) ? (wi + 1) : 0];
-    return (uint32_t) ((((uint64_t) hi << 32) | (uint64_t) lo) >> (64 - off - T::L)) & l_mask;
-}
+struct FitqV4Lane {
+    int wi0, lwi0, off0, wi1, lwi1, off1;
+    uint32_t k0, k1;
+
+    __device__ __forceinline__ explicit FitqV4Lane(int lane) {
+        using T = FitqTraits<CodeIdx>;
+        int s0 = (lane + 1) * T::kS_c - T::L;
+        if (s0 < 0) s0 += T::B;
+        wi0 = s0 >> 5;
+        lwi0 = (wi0 + 1 < T::wc) ? (wi0 + 1) : 0;
+        off0 = s0 & 31;
+        int s1 = (lane + 33) * T::kS_c - T::L;
+        if (s1 < 0) s1 += T::B;
+        wi1 = s1 >> 5;
+        lwi1 = (wi1 + 1 < T::wc) ? (wi1 + 1) : 0;
+        off1 = s1 & 31;
+        const int ph = lane & 3;
+        k0 = kK0[ph];
+        k1 = kK1[ph];
+    }
+
+    __device__ __forceinline__ uint32_t fine_step(uint32_t wf_reg, int t) const {
+        using T = FitqTraits<CodeIdx>;
+        constexpr uint32_t M = 0xFFFFFFFFu;
+        if constexpr (T::f_bits == 0) {
+            return 0u;
+        } else if constexpr (T::f_bits == 1) {
+            return (__shfl_sync(M, wf_reg, t >> 3) >> (t & 7)) & 0x01010101u;
+        } else if constexpr (T::f_bits == 2) {
+            return (__shfl_sync(M, wf_reg, t >> 2) >> (2 * (t & 3))) & 0x03030303u;
+        } else if constexpr (T::f_bits == 4) {
+            return (__shfl_sync(M, wf_reg, t >> 1) >> (4 * (t & 1))) & 0x0F0F0F0Fu;
+        } else {
+            const int g = t >> 3, s = t & 7;
+            const uint32_t u0 = __shfl_sync(M, wf_reg, 3 * g + 0);
+            const uint32_t u1 = __shfl_sync(M, wf_reg, 3 * g + 1);
+            const uint32_t u2 = __shfl_sync(M, wf_reg, 3 * g + 2);
+            switch (s) {
+                case 0: return u0 & 0x07070707u;
+                case 1: return (u0 >> 3) & 0x07070707u;
+                case 2: return u1 & 0x07070707u;
+                case 3: return (u1 >> 3) & 0x07070707u;
+                case 4: return u2 & 0x07070707u;
+                case 5: return (u2 >> 3) & 0x07070707u;
+                case 6: return ((u0 >> 6) & 0x03030303u) | ((u1 >> 4) & 0x04040404u);
+                default: return ((u1 >> 7) & 0x01010101u) | ((u2 >> 5) & 0x06060606u);
+            }
+        }
+    }
+
+    __device__ __forceinline__ uint32_t pack_step(uint32_t st, uint32_t fw) const {
+        using T = FitqTraits<CodeIdx>;
+        const uint32_t A = st * k0;
+        uint32_t cw;
+        if constexpr (T::mode == 1) {
+            cw = q2_dev(A);
+        } else if constexpr (T::mode == 2) {
+            const uint32_t Bw = st * k1;
+            cw = q2_dev(A) + (Bw & 0x0F0F0F0Fu);
+        } else {
+            const uint32_t Bw = st * k1;
+            cw = q2_dev(A) + q2_dev(Bw);
+        }
+        uint32_t p = (T::f_bits > 0) ? ((uint32_t) T::sc * cw + (uint32_t) T::delta * fw) : cw;
+        if constexpr (T::xor_s8) p ^= 0x80808080u;
+        return p;
+    }
+
+    __device__ __forceinline__ void decode_tile(const uint32_t* w, int lane, uint32_t& out0, uint32_t& out1) const {
+        using T = FitqTraits<CodeIdx>;
+        constexpr uint32_t M = 0xFFFFFFFFu;
+        const uint32_t wc_reg = (lane < T::wc) ? __ldg(w + lane) : 0u;
+        uint32_t wf_reg = 0u;
+        if constexpr (T::f_bits > 0) {
+            wf_reg = (lane < (T::W - T::wc)) ? __ldg(w + T::wc + lane) : 0u;
+        }
+        // __funnelshift_l(lo, hi, shift) computes (hi << shift) | (lo >> (32 - shift)).
+        uint32_t st0 = __funnelshift_l(__shfl_sync(M, wc_reg, lwi0), __shfl_sync(M, wc_reg, wi0), off0);
+        uint32_t st1 = __funnelshift_l(__shfl_sync(M, wc_reg, lwi1), __shfl_sync(M, wc_reg, wi1), off1);
+        if constexpr (T::L == 24) {
+            st0 >>= 8;
+            st1 >>= 8;
+        }
+        out0 = pack_step(st0, fine_step(wf_reg, lane));
+        out1 = pack_step(st1, fine_step(wf_reg, lane + 32));
+    }
+
+    __device__ __forceinline__ void decode_pair(const uint32_t* w_kt0, int lane, uint32_t (&a)[4]) const {
+        using T = FitqTraits<CodeIdx>;
+        decode_tile(w_kt0, lane, a[0], a[1]);
+        decode_tile(w_kt0 + T::W, lane, a[2], a[3]);
+    }
+};
 
 template <int CodeIdx>
 __device__ __forceinline__ void decode_step_to_s8(const uint32_t* w, int t, uint8_t* out256) {
     using T = FitqTraits<CodeIdx>;
-    const uint32_t st = extract_state_ring<CodeIdx>(w, t);
+    int s0 = (t + 1) * T::kS_c - T::L;
+    if (s0 < 0) s0 += T::B;
+    const int wi = s0 >> 5, off = s0 & 31;
+    const uint32_t hi = w[wi];
+    const uint32_t lo = w[(wi + 1 < T::wc) ? (wi + 1) : 0];
+    uint32_t st = __funnelshift_l(lo, hi, off);
+    if constexpr (T::L == 24) st >>= 8;
     const int ph = t & 3;
     const uint32_t A = st * kK0[ph];
     const uint32_t Bw = st * kK1[ph];
-    const uint32_t fw = extract_fine_step<CodeIdx>(w + T::wc, t);
     constexpr int nq = T::V / 4;
 #pragma unroll
     for (int qi = 0; qi < nq; ++qi) {
         uint32_t cw = 0u;
         if constexpr (T::mode == 1) {
-            const uint32_t X = (qi == 0) ? A : Bw;
-            cw = X - 15u * ((X >> 4) & 0x0F0F0F0Fu);
+            cw = q2_dev((qi == 0) ? A : Bw);
         } else if constexpr (T::mode == 2) {
-            cw = (A - 15u * ((A >> 4) & 0x0F0F0F0Fu)) + (Bw & 0x0F0F0F0Fu);
+            cw = q2_dev(A) + (Bw & 0x0F0F0F0Fu);
         } else if constexpr (T::mode == 3) {
-            cw = (A - 15u * ((A >> 4) & 0x0F0F0F0Fu)) + (Bw - 15u * ((Bw >> 4) & 0x0F0F0F0Fu));
+            cw = q2_dev(A) + q2_dev(Bw);
         } else if constexpr (T::mode == 16) {
             cw = (qi == 0) ? (A & 0x0F0F0F0Fu) : ((A >> 4) & 0x0F0F0F0Fu);
         } else if constexpr (T::mode == 17) {
@@ -221,24 +285,15 @@ __device__ __forceinline__ void decode_step_to_s8(const uint32_t* w, int t, uint
         } else {
             cw = (A >> (2 * qi)) & 0x03030303u;
         }
-        uint32_t packed = 0u;
-        if constexpr (T::f_bits > 0) {
-            // sc * cv + delta * fv per byte lane (all results fit in 0..240, no byte carry).
-            packed = (uint32_t) T::sc * cw + (uint32_t) T::delta * fw;
-        } else {
-            packed = cw;
-        }
-        if constexpr (T::xor_s8) packed ^= 0x80808080u;
-        *reinterpret_cast<uint32_t*>(out256 + t * T::V + 4 * qi) = packed;
+        if constexpr (T::xor_s8) cw ^= 0x80808080u;
+        *reinterpret_cast<uint32_t*>(out256 + t * T::V + 4 * qi) = cw;
     }
 }
 
-// Warp-cooperative decode of one 16x16 tile into shared memory `sm[256]`.
-// Caller must pass a warp-uniform `w` and follow with `__syncwarp()`.
 template <int CodeIdx>
 __device__ __forceinline__ void decode_tile_s8_warp(const uint32_t* w, uint32_t* s_words, uint8_t* sm256, int lane) {
     using T = FitqTraits<CodeIdx>;
-    for (int i = lane; i < T::W; i += 32) s_words[i] = w[i];
+    for (int i = lane; i < T::W; i += 32) s_words[i] = __ldg(w + i);
     __syncwarp();
     for (int t = lane; t < T::n_steps; t += 32) decode_step_to_s8<CodeIdx>(s_words, t, sm256);
     __syncwarp();
@@ -256,12 +311,9 @@ __device__ __forceinline__ void decode_ring_u8_rt(int type, const uint32_t* w, u
         int s0 = (t + 1) * c.kS_c - c.L;
         if (s0 < 0) s0 += B;
         const int wi = s0 >> 5, off = s0 & 31;
-        const uint32_t hi = w[wi];
-        const uint32_t lo = w[(wi + 1 < wc) ? (wi + 1) : 0];
-        const uint32_t st = (uint32_t) ((((uint64_t) hi << 32) | (uint64_t) lo) >> (64 - off - c.L)) & l_mask;
+        const uint32_t st = __funnelshift_l(w[(wi + 1 < wc) ? (wi + 1) : 0], w[wi], off) & l_mask;
         const int ph = t & 3;
-        const uint32_t A = st * kK0[ph];
-        const uint32_t Bw = st * kK1[ph];
+        const uint32_t A = st * kK0[ph], Bw = st * kK1[ph];
         uint32_t fw = 0u;
         if (c.f_bits == 1) fw = (pw[t >> 3] >> (t & 7)) & 0x01010101u;
         else if (c.f_bits == 2) fw = (pw[t >> 2] >> (2 * (t & 3))) & 0x03030303u;
@@ -281,23 +333,14 @@ __device__ __forceinline__ void decode_ring_u8_rt(int type, const uint32_t* w, u
         const int nq = c.V / 4;
         for (int qi = 0; qi < nq; ++qi) {
             uint32_t cw = 0u;
-            if (c.mode_id == 1) {
-                const uint32_t X = (qi == 0) ? A : Bw;
-                cw = X - 15u * ((X >> 4) & 0x0F0F0F0Fu);
-            } else if (c.mode_id == 2) {
-                cw = (A - 15u * ((A >> 4) & 0x0F0F0F0Fu)) + (Bw & 0x0F0F0F0Fu);
-            } else if (c.mode_id == 3) {
-                cw = (A - 15u * ((A >> 4) & 0x0F0F0F0Fu)) + (Bw - 15u * ((Bw >> 4) & 0x0F0F0F0Fu));
-            } else if (c.mode_id == 16) {
-                cw = (qi == 0) ? (A & 0x0F0F0F0Fu) : ((A >> 4) & 0x0F0F0F0Fu);
-            } else if (c.mode_id == 17) {
-                const uint32_t S = A - ((A >> 1) & 0x55555555u);
-                cw = (S >> (2 * qi)) & 0x03030303u;
-            } else {
-                cw = (A >> (2 * qi)) & 0x03030303u;
-            }
-            const uint32_t packed = (c.f_bits > 0) ? ((uint32_t) c.sc * cw + (uint32_t) c.delta * fw) : cw;
-            *reinterpret_cast<uint32_t*>(out256 + t * c.V + 4 * qi) = packed;
+            if (c.mode_id == 1) cw = q2_dev((qi == 0) ? A : Bw);
+            else if (c.mode_id == 2) cw = q2_dev(A) + (Bw & 0x0F0F0F0Fu);
+            else if (c.mode_id == 3) cw = q2_dev(A) + q2_dev(Bw);
+            else if (c.mode_id == 16) cw = (qi == 0) ? (A & 0x0F0F0F0Fu) : ((A >> 4) & 0x0F0F0F0Fu);
+            else if (c.mode_id == 17) cw = ((A - ((A >> 1) & 0x55555555u)) >> (2 * qi)) & 0x03030303u;
+            else cw = (A >> (2 * qi)) & 0x03030303u;
+            *reinterpret_cast<uint32_t*>(out256 + t * c.V + 4 * qi) =
+                (c.f_bits > 0) ? ((uint32_t) c.sc * cw + (uint32_t) c.delta * fw) : cw;
         }
     }
 }

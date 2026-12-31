@@ -108,12 +108,11 @@ double rel_l2(const std::vector<float>& got, const std::vector<float>& ref) {
     return std::sqrt(num / std::max(den, 1e-30));
 }
 
-bool check_dense(int type, int n_in, int n_out, int groups, int rot_in, int rot_out, bool check_inv) {
-    uint64_t rng = 0x123456789ABCDEFULL ^ (uint64_t) type * 131u ^ (uint64_t) (rot_out * 17 + groups * 97);
+bool check_dense(int type, int n_in, int n_out, int groups, int rot_in, int rot_out, bool check_inv, int T = 17) {
+    uint64_t rng = 0x123456789ABCDEFULL ^ (uint64_t) type * 131u ^ (uint64_t) (rot_out * 17 + groups * 97 + T * 7);
     auto blob = make_dense_blob(rng, type, n_in, n_out, groups, rot_in, rot_out);
     const int total_in = groups * n_in;
     const int total_out = groups * n_out;
-    const int T = 17;
     std::vector<float> x((size_t) T * total_in);
     for (float& v : x) v = rand_f32(rng, 0.5f);
 
@@ -152,23 +151,49 @@ bool check_dense(int type, int n_in, int n_out, int groups, int rot_in, int rot_
     bool ok = err < 2.5e-2;
 
     if (check_inv) {
+        const int row_chk = std::min(9, T - 1);
         std::vector<float> got1(total_out, 0.0f);
         if (groups == 1)
-            fitq_dense_gemm(type, hdr, d_blob, d_x + 9 * total_in, d_y, n_in, n_out, 1, d_scr, nullptr);
+            fitq_dense_gemm(type, hdr, d_blob, d_x + (size_t) row_chk * total_in, d_y, n_in, n_out, 1, d_scr, nullptr);
         else
-            fitq_dense_grouped_gemm(type, hdr, d_blob, d_x + 9 * total_in, d_y, n_in, n_out, groups, 1, d_scr, nullptr);
+            fitq_dense_grouped_gemm(type, hdr, d_blob, d_x + (size_t) row_chk * total_in, d_y, n_in, n_out, groups, 1,
+                                    d_scr, nullptr);
         ck(cudaMemcpy(got1.data(), d_y, got1.size() * 4, cudaMemcpyDeviceToHost), "cpy y1");
-        if (std::memcmp(got1.data(), got.data() + 9 * total_out, (size_t) total_out * 4) != 0) {
-            std::printf("FAIL invariance type=%d groups=%d rot_out=%d\n", type, groups, rot_out);
-            ok = false;
+        if (T <= 8) {
+            if (std::memcmp(got1.data(), got.data() + (size_t) row_chk * total_out, (size_t) total_out * 4) != 0) {
+                std::printf("FAIL decode bitwise invariance type=%d T=%d groups=%d rot_out=%d\n", type, T, groups, rot_out);
+                ok = false;
+            }
+        } else {
+            const std::vector<float> slice(got.begin() + (size_t) row_chk * total_out,
+                                           got.begin() + (size_t) (row_chk + 1) * total_out);
+            const double inv_err = rel_l2(got1, slice);
+            if (inv_err > 1e-6) {
+                std::printf("FAIL decode-vs-prefill invariance type=%d T=%d err=%.5e\n", type, T, inv_err);
+                ok = false;
+            }
+            // Within prefill (NT=4/8), compare T=9 vs T=T slice bitwise when same regime.
+            if (T == 70) {
+                std::vector<float> got33((size_t) 33 * total_out, 0.0f);
+                if (groups == 1)
+                    fitq_dense_gemm(type, hdr, d_blob, d_x, d_y, n_in, n_out, 33, d_scr, nullptr);
+                else
+                    fitq_dense_grouped_gemm(type, hdr, d_blob, d_x, d_y, n_in, n_out, groups, 33, d_scr, nullptr);
+                ck(cudaMemcpy(got33.data(), d_y, got33.size() * 4, cudaMemcpyDeviceToHost), "cpy y33");
+                if (std::memcmp(got33.data() + (size_t) row_chk * total_out,
+                                got.data() + (size_t) row_chk * total_out, (size_t) total_out * 4) != 0) {
+                    std::printf("FAIL prefill bitwise invariance type=%d T=33 vs 70\n", type);
+                    ok = false;
+                }
+            }
         }
     }
     cudaFree(d_blob);
     cudaFree(d_x);
     cudaFree(d_y);
     cudaFree(d_scr);
-    std::printf("%s dense type=%d (%dx%d g=%d ri=%d ro=%d) rel_f64=%.5e\n",
-                ok ? "PASS" : "FAIL", type, n_out, n_in, groups, rot_in, rot_out, err);
+    std::printf("%s dense type=%d (%dx%d g=%d ri=%d ro=%d T=%d) rel_f64=%.5e\n",
+                ok ? "PASS" : "FAIL", type, n_out, n_in, groups, rot_in, rot_out, T, err);
     return ok;
 }
 
@@ -393,11 +418,18 @@ int main(int argc, char** argv) {
     }
     bool ok = true;
     for (int t = kFitqTypeBase; t < kFitqTypeBase + kFitqCodeCount; ++t) {
-        ok = check_dense(t, 256, 128, 1, 128, 1, t == kFitqTypeBase || t == kFitqTypeBase + 14) && ok;
+        ok = check_dense(t, 256, 128, 1, 128, 1, t == kFitqTypeBase || t == kFitqTypeBase + 14, 5) && ok;
     }
-    ok = check_dense(kFitqPlain8, 256, 128, 1, 128, 1, true) && ok;
-    ok = check_dense(kFitqPlain8, 256, 128, 1, 128, 128, true) && ok;
-    ok = check_dense(kFitqTypeBase + 10, 256, 128, 8, 128, 1, true) && ok;
+    ok = check_dense(kFitqTypeBase + 10, 256, 128, 1, 128, 1, true, 17) && ok;
+    ok = check_dense(kFitqTypeBase + 10, 256, 128, 1, 128, 1, true, 70) && ok;
+    ok = check_dense(kFitqTypeBase + 14, 256, 128, 1, 128, 128, true, 17) && ok;
+    ok = check_dense(kFitqTypeBase + 14, 256, 128, 1, 128, 128, true, 70) && ok;
+    ok = check_dense(kFitqPlain8, 256, 128, 1, 128, 1, true, 5) && ok;
+    ok = check_dense(kFitqPlain8, 256, 128, 1, 128, 1, true, 17) && ok;
+    ok = check_dense(kFitqPlain8, 256, 128, 1, 128, 1, true, 70) && ok;
+    ok = check_dense(kFitqPlain8, 256, 128, 1, 128, 128, true, 70) && ok;
+    ok = check_dense(kFitqTypeBase + 10, 256, 128, 8, 128, 1, true, 5) && ok;
+    ok = check_dense(kFitqTypeBase + 10, 256, 128, 8, 128, 1, true, 70) && ok;
     ok = check_experts_and_dequant(kFitqTypeBase + 4, kFitqTypeBase + 6, 256, 128) && ok;
     ok = check_experts_and_dequant(kFitqTypeBase + 10, kFitqTypeBase + 14, 256, 128) && ok;
     ok = check_experts_v8(256, 128) && ok;

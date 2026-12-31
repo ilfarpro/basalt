@@ -74,7 +74,7 @@ void fitq_dense_grouped_gemm(int type, const cpu::FitqMatHeader& hdr, const void
 struct FitqActBuf {
     int8_t* a;         // [rows][stride_k]
     float* scale;      // [rows][stride_k / 128]
-    float* bias;       // [rows]
+    int32_t* sum_a;    // [rows][stride_k / 128]
 };
 
 struct FitqExpertRowsArgs {
