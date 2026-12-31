@@ -3,8 +3,10 @@
 
 #include "basalt/core/device_copy.hpp"
 #include "basalt/kernels/cpu/fitq_cpu.hpp"
+#include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/fitq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/models/deepseek41/kernels.hpp"
 #include "models/deepseek41/dspark.hpp"
@@ -481,7 +483,7 @@ void dspark_parity_batch(std::mt19937& rng, std::normal_distribution<float>& nd,
         fmt.down_off = L.down_off;
         fmt.bytes = L.bytes;
         fmt.tail = tail_b;
-        const auto isa = cpu::detect_exl3_isa();
+        const auto isa = cpu::Exl3Isa::scalar;
         auto cpu_ref_run = [&](const std::vector<int32_t>& ids_v) {
             std::vector<float> ref((size_t) kT * kK * kOut, 0.0f);
             std::vector<float> gbuf(kFF), ubuf(kFF), hbuf(kFF);
