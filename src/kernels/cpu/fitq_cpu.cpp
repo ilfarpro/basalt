@@ -430,7 +430,7 @@ void fitq_gu_rows_raw(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, cons
     const int ne = (int) f.n_embd, nf = (int) f.n_ff;
     const FitqExpertTail tl = fitq_expert_tail(blob + f.bytes - f.tail, ne, nf);
     FitqAct acts[kFitqMaxTokens];
-    const FitqAct* ptrs[kFitqMaxTokens];
+    const FitqAct* ptrs[kFitqMaxTokens] = {};
     for (int t = 0; t < nt; ++t) {
         fitq_prep(isa, x[t], tl.gu_sign_in, ne, acts[t]);
         ptrs[t] = &acts[t];
@@ -476,7 +476,7 @@ void fitq_gu_rows(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const fl
     const SwiGlu sw{f.swiglu_limit, f.gate_softcap, f.up_softcap, f.gelu};
     const uint32_t* u_sign = tl.gu_sign_out + (nf / 32);
     FitqAct acts[kFitqMaxTokens];
-    const FitqAct* ptrs[kFitqMaxTokens];
+    const FitqAct* ptrs[kFitqMaxTokens] = {};
     float u_tmp[kFitqMaxTokens][kNativeMaxFF];
     float* u_ptrs[kFitqMaxTokens];
     for (int t = 0; t < nt; ++t) {
@@ -520,7 +520,7 @@ void fitq_down_rows(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const 
     const int ne = (int) f.n_embd, nf = (int) f.n_ff;
     const FitqExpertTail tl = fitq_expert_tail(blob + f.bytes - f.tail, ne, nf);
     FitqAct acts[kFitqMaxTokens];
-    const FitqAct* ptrs[kFitqMaxTokens];
+    const FitqAct* ptrs[kFitqMaxTokens] = {};
     for (int t = 0; t < nt; ++t) {
         fitq_prep(isa, h[t], tl.dn_sign_in, nf, acts[t]);
         ptrs[t] = &acts[t];

@@ -3,6 +3,7 @@
 // interleaved FP16 dequant, and batch/position bitwise invariance.
 #include "basalt/kernels/fitq_kernels.hpp"
 #include "basalt/kernels/cpu/fitq_cpu.hpp"
+#include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 
 #include <cuda_runtime.h>
