@@ -192,7 +192,8 @@ bool check_experts_and_dequant(int gu_type, int d_type, int ne, int nf) {
     fmt.d_row = L.d_row;
     fmt.up_off = L.up_off;
     fmt.down_off = L.down_off;
-    fmt.blob_bytes = L.bytes;
+    fmt.bytes = L.bytes;
+    fmt.tail = fitq_expert_tail_bytes(ne, nf);
 
     std::vector<float> ref_out((size_t) n_tok * ne, 0.0f);
     std::vector<const float*> xp(n_tok);
