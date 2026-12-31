@@ -481,6 +481,7 @@ fitq_plain8_vrescore_kernel(const uint8_t* __restrict__ w, const float* __restri
     float* ssc = reinterpret_cast<float*>(sx_i + (size_t) slab_max * XI);
     uint32_t* list = reinterpret_cast<uint32_t*>(ssc + (size_t) slab_max * NB);
     __shared__ float thr[8];
+    __shared__ float warp_acc[VRESCORE / 32][4][8];
     __shared__ unsigned count;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int sw = lane >> 3, sl = lane & 7, half_p = sl >> 2, t = sl & 3;
@@ -544,7 +545,14 @@ fitq_plain8_vrescore_kernel(const uint8_t* __restrict__ w, const float* __restri
                     const int m = 2 * half_p + hi8;
                     const uint8_t* hi3_band = w + (size_t) band * kBandBytes;
                     const uint8_t* lo5_band = hi3_band + (size_t) NB * kHi3BlkBytes;
-                    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+                    if (sl == 0) {
+                        uint32_t cm0 = col_mask;
+                        while (cm0 != 0u) {
+                            const int cc = __ffs((int) cm0) - 1;
+                            cm0 &= cm0 - 1u;
+                            warp_acc[warp][sw][cc] = 0.0f;
+                        }
+                    }
                     for (int blk = sw; blk < NB; blk += 4) {
                         const uint8_t* h3 = hi3_band + (size_t) blk * kHi3BlkBytes;
                         const uint8_t* l5 = lo5_band + (size_t) blk * kLo5BlkBytes;
@@ -583,21 +591,22 @@ fitq_plain8_vrescore_kernel(const uint8_t* __restrict__ w, const float* __restri
                             isum = DP4A((int) w4[3], xp[24], isum);
 #pragma unroll
                             for (int o = 4; o; o >>= 1) isum += __shfl_xor_sync(0xffffffffu, isum, o);
-                            if (sl == 0) acc[cc] = fmaf((float) isum, ssc[(size_t) cc * NB + blk], acc[cc]);
+                            if (sl == 0) {
+                                warp_acc[warp][sw][cc] =
+                                    fmaf((float) isum, ssc[(size_t) cc * NB + blk], warp_acc[warp][sw][cc]);
+                            }
                         }
                     }
-                    const float sr = __ldg(s_row + r) * unit;
-                    uint32_t cm = col_mask;
-                    while (cm != 0u) {
-                        const int cc = __ffs((int) cm) - 1;
-                        cm &= cm - 1u;
-                        const float a1 = __shfl_sync(0xffffffffu, acc[cc], 8);
-                        const float a2 = __shfl_sync(0xffffffffu, acc[cc], 16);
-                        const float a3 = __shfl_sync(0xffffffffu, acc[cc], 24);
-                        if (lane == 0) {
-                            float sum = acc[cc] + a1;
-                            sum += a2;
-                            sum += a3;
+                    __syncwarp();
+                    if (lane == 0) {
+                        const float sr = __ldg(s_row + r) * unit;
+                        uint32_t cm = col_mask;
+                        while (cm != 0u) {
+                            const int cc = __ffs((int) cm) - 1;
+                            cm &= cm - 1u;
+                            float sum = warp_acc[warp][0][cc] + warp_acc[warp][1][cc];
+                            sum += warp_acc[warp][2][cc];
+                            sum += warp_acc[warp][3][cc];
                             y[(size_t) (c0 + cc) * n_out + r] = sr * sum;
                         }
                     }
@@ -781,7 +790,8 @@ constexpr size_t vrescore_smem(int slab_max) {
     return (size_t) slab_max * ((size_t) N_IN + (size_t) v_blocks(N_IN) * sizeof(float)) +
            (size_t) VLIST * sizeof(uint32_t);
 }
-static_assert(vrescore_smem<5120>(8) <= 99u * 1024u, "max rescore dynamic smem must fit within 99 KiB opt-in limit");
+static_assert(vrescore_smem<5120>(8) + (VRESCORE / 32) * 4 * 8 * sizeof(float) <= 99u * 1024u,
+              "max rescore total smem must fit within 99 KiB opt-in limit");
 
 template <int N_IN>
 void ensure_vpack_attr(int dev) {
