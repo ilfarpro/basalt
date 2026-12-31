@@ -867,3 +867,91 @@ void finish_avx2(float* v, const uint32_t* sign_out, int r0, int r1) {
 }
 
 }  // namespace basalt::kernels::cpu::fitq_detail
+
+namespace basalt::kernels::cpu {
+namespace {
+
+template <int K>
+BASALT_FORCEINLINE void wsum_rows_avx2_k(float* __restrict__ dst, const float* const* __restrict__ src,
+                                         const float* __restrict__ w, int n) noexcept {
+    __m256 vw[K];
+    for (int k = 0; k < K; ++k) vw[k] = _mm256_broadcast_ss(w + k);
+    int i = 0;
+    for (; i + 32 <= n; i += 32) {
+        __m256 a0 = _mm256_mul_ps(_mm256_loadu_ps(src[0] + i + 0), vw[0]);
+        __m256 a1 = _mm256_mul_ps(_mm256_loadu_ps(src[0] + i + 8), vw[0]);
+        __m256 a2 = _mm256_mul_ps(_mm256_loadu_ps(src[0] + i + 16), vw[0]);
+        __m256 a3 = _mm256_mul_ps(_mm256_loadu_ps(src[0] + i + 24), vw[0]);
+        for (int k = 1; k < K; ++k) {
+            const float* sk = src[k] + i;
+            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(sk + 0), vw[k], a0);
+            a1 = _mm256_fmadd_ps(_mm256_loadu_ps(sk + 8), vw[k], a1);
+            a2 = _mm256_fmadd_ps(_mm256_loadu_ps(sk + 16), vw[k], a2);
+            a3 = _mm256_fmadd_ps(_mm256_loadu_ps(sk + 24), vw[k], a3);
+        }
+        _mm256_storeu_ps(dst + i + 0, a0);
+        _mm256_storeu_ps(dst + i + 8, a1);
+        _mm256_storeu_ps(dst + i + 16, a2);
+        _mm256_storeu_ps(dst + i + 24, a3);
+    }
+    for (; i + 8 <= n; i += 8) {
+        __m256 a0 = _mm256_mul_ps(_mm256_loadu_ps(src[0] + i), vw[0]);
+        for (int k = 1; k < K; ++k) a0 = _mm256_fmadd_ps(_mm256_loadu_ps(src[k] + i), vw[k], a0);
+        _mm256_storeu_ps(dst + i, a0);
+    }
+    for (; i < n; ++i) {
+        float s = w[0] * src[0][i];
+        for (int k = 1; k < K; ++k) s += w[k] * src[k][i];
+        dst[i] = s;
+    }
+}
+
+}  // namespace
+
+void weighted_sum_rows_f32_avx2(float* dst, const float* const* src, const float* w, int count, int n) noexcept {
+    if (count <= 0 || n <= 0) return;
+    switch (count) {
+        case 1: wsum_rows_avx2_k<1>(dst, src, w, n); return;
+        case 2: wsum_rows_avx2_k<2>(dst, src, w, n); return;
+        case 3: wsum_rows_avx2_k<3>(dst, src, w, n); return;
+        case 4: wsum_rows_avx2_k<4>(dst, src, w, n); return;
+        case 5: wsum_rows_avx2_k<5>(dst, src, w, n); return;
+        case 6: wsum_rows_avx2_k<6>(dst, src, w, n); return;
+        default: {
+            int i = 0;
+            for (; i + 32 <= n; i += 32) {
+                const __m256 w0 = _mm256_broadcast_ss(w);
+                __m256 a0 = _mm256_mul_ps(_mm256_loadu_ps(src[0] + i + 0), w0);
+                __m256 a1 = _mm256_mul_ps(_mm256_loadu_ps(src[0] + i + 8), w0);
+                __m256 a2 = _mm256_mul_ps(_mm256_loadu_ps(src[0] + i + 16), w0);
+                __m256 a3 = _mm256_mul_ps(_mm256_loadu_ps(src[0] + i + 24), w0);
+                for (int k = 1; k < count; ++k) {
+                    const __m256 wk = _mm256_broadcast_ss(w + k);
+                    const float* sk = src[k] + i;
+                    a0 = _mm256_fmadd_ps(_mm256_loadu_ps(sk + 0), wk, a0);
+                    a1 = _mm256_fmadd_ps(_mm256_loadu_ps(sk + 8), wk, a1);
+                    a2 = _mm256_fmadd_ps(_mm256_loadu_ps(sk + 16), wk, a2);
+                    a3 = _mm256_fmadd_ps(_mm256_loadu_ps(sk + 24), wk, a3);
+                }
+                _mm256_storeu_ps(dst + i + 0, a0);
+                _mm256_storeu_ps(dst + i + 8, a1);
+                _mm256_storeu_ps(dst + i + 16, a2);
+                _mm256_storeu_ps(dst + i + 24, a3);
+            }
+            for (; i + 8 <= n; i += 8) {
+                __m256 a0 = _mm256_mul_ps(_mm256_loadu_ps(src[0] + i), _mm256_broadcast_ss(w));
+                for (int k = 1; k < count; ++k)
+                    a0 = _mm256_fmadd_ps(_mm256_loadu_ps(src[k] + i), _mm256_broadcast_ss(w + k), a0);
+                _mm256_storeu_ps(dst + i, a0);
+            }
+            for (; i < n; ++i) {
+                float s = w[0] * src[0][i];
+                for (int k = 1; k < count; ++k) s += w[k] * src[k][i];
+                dst[i] = s;
+            }
+            return;
+        }
+    }
+}
+
+}  // namespace basalt::kernels::cpu

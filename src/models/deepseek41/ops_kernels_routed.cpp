@@ -368,12 +368,37 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     // the second card's fetched experts run once their copies land, long after these launches
     if (peer && !peer->run_fetched(err)) return false;
     // the sum goes out now, behind the word the host writes once the CPU's and the second card's rows landed: its
-    // launch and the next layer's are off the path from the last rows to the sum
+    // launch and the next layer's are off the path from the last rows to the sum. When a token has >= 2 host-resident
+    // rows (CPU + non-P2P peer), pre-reduce them into one mapped row on the host before jw.raise() to cut GPU 0 PCIe reads.
+    static_assert(kMaxRows <= 64, "host_mask bitset covers every window row");
     WindowRowPtrs rp{};
-    for (int r = 0; r < T * K; ++r)
-        rp.p[r] = (lk.dev[uidx[r]] || (p2p_direct && lk.peer[uidx[r]]))
-                      ? ex_rows_ + (size_t) r * n
-                      : lk.dropped[uidx[r]] ? tier_->zero_row() : d_rows_ + (size_t) r * n;
+    int host_idx[kMaxRows][kMaxK] = {};
+    int host_cnt[kMaxRows] = {};
+    int reduce_toks[kMaxRows] = {};
+    int n_reduce = 0;
+    uint64_t host_mask = 0;
+    const bool can_host_reduce = h_w_ && h_host_sum_ && d_host_sum_;
+    for (int t = 0; t < T; ++t) {
+        int hc = 0;
+        for (int k = 0; k < K; ++k) {
+            const int r = t * K + k;
+            const int u = uidx[r];
+            if (lk.dev[u] || (p2p_direct && lk.peer[u])) {
+                rp.p[r] = ex_rows_ + (size_t) r * n;
+            } else if (lk.dropped[u]) {
+                rp.p[r] = tier_->zero_row();
+            } else {
+                host_idx[t][hc++] = r;
+                rp.p[r] = d_rows_ + (size_t) r * n;
+            }
+        }
+        host_cnt[t] = hc;
+        if (can_host_reduce && hc >= 2) {
+            host_mask |= (1ull << t);
+            reduce_toks[n_reduce++] = t;
+            for (int j = 0; j < hc; ++j) rp.p[host_idx[t][j]] = nullptr;
+        }
+    }
     if (p2p_join) {
         kernels::wait_word(d_peer_join_, peer_seq, stream);
     } else if (cpu || reading || on_peer) {
@@ -382,7 +407,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         jw.armed = true;
         kernels::wait_word(d_join_, jw.value, stream);
     }
-    weighted_sum_window(rp, w, T, K, n, out, stream, shared_out);
+    weighted_sum_window(rp, w, T, K, n, out, stream, shared_out, host_mask ? d_host_sum_ : nullptr, host_mask);
     tier_->mark_gap(st);   // the promotions' copies start behind the sum, overlapping the next layer's attention/head
     for (int r = 0; r < T * K; ++r) h_ids_[r] = kIdPending;
     sc_->ids_read = false;
@@ -409,6 +434,34 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     const bool defer_peer_finish =
         p2p_join && shared_out != nullptr && il + 1 < g_.n_layers && tier_->peer_for(tl + 1) == peer;
     if (!defer_peer_finish && peer && !peer->finish(nullptr, err)) return false;
+    if (n_reduce > 0) {
+        struct HostReduceCtx {
+            const float* h_rows;
+            const float* h_w;
+            float* h_host_sum;
+            const int (*host_idx)[kMaxK];
+            const int* host_cnt;
+            const int* reduce_toks;
+            int n;
+        } rctx{h_rows_, h_w_, h_host_sum_, host_idx, host_cnt, reduce_toks, n};
+        auto do_tok = [](void* p, int i) {
+            const auto* c = static_cast<const HostReduceCtx*>(p);
+            const int t = c->reduce_toks[i];
+            const int cnt = c->host_cnt[t];
+            const float* srcs[kMaxK];
+            float ws[kMaxK];
+            for (int j = 0; j < cnt; ++j) {
+                const int r = c->host_idx[t][j];
+                srcs[j] = c->h_rows + (size_t) r * c->n;
+                ws[j] = c->h_w[r];
+            }
+            kernels::cpu::weighted_sum_rows_f32(c->h_host_sum + (size_t) t * c->n, srcs, ws, cnt, c->n);
+        };
+        if (n_reduce >= 2 && tier_->pool() && tier_->pool()->active_workers() >= 2)
+            tier_->pool()->parallel_for(n_reduce, do_tok, &rctx);
+        else
+            for (int i = 0; i < n_reduce; ++i) do_tok(&rctx, i);
+    }
     jw.raise();
     tier_->pump(-1, 2 + T);
     return overlap_ok;
@@ -753,12 +806,26 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     // the second card's fetched experts run once their copies land, long after these launches
     if (peer && !peer->run_fetched(err)) return false;
     // the sum goes out now, behind the word the host writes once the CPU's and the second card's rows landed: its
-    // launch and the next layer's are off the path from the last rows to the sum
+    // launch and the next layer's are off the path from the last rows to the sum. When >= 2 rows are host-resident
+    // (CPU + non-P2P peer), pre-reduce them into h_host_sum_ before jw.raise() to cut GPU 0 PCIe reads.
     RowPtrs rp{};
-    for (int k = 0; k < K; ++k)
-        rp.p[k] = (lk.dev[k] || (p2p_direct && lk.peer[k]))
-                      ? ex_rows_ + (size_t) k * g_.n_embd
-                      : lk.dropped[k] ? tier_->zero_row() : d_rows_ + (size_t) k * g_.n_embd;
+    int host_idx[kMaxK] = {};
+    int host_cnt = 0;
+    const bool can_host_reduce = h_w_ && h_host_sum_ && d_host_sum_;
+    for (int k = 0; k < K; ++k) {
+        if (lk.dev[k] || (p2p_direct && lk.peer[k])) {
+            rp.p[k] = ex_rows_ + (size_t) k * g_.n_embd;
+        } else if (lk.dropped[k]) {
+            rp.p[k] = tier_->zero_row();
+        } else {
+            host_idx[host_cnt++] = k;
+            rp.p[k] = d_rows_ + (size_t) k * g_.n_embd;
+        }
+    }
+    const bool use_host_sum = can_host_reduce && host_cnt >= 2;
+    if (use_host_sum) {
+        for (int j = 0; j < host_cnt; ++j) rp.p[host_idx[j]] = nullptr;
+    }
     if (p2p_join) {
         kernels::wait_word(d_peer_join_, peer_seq, stream);
     } else if (cpu || reading || on_peer) {
@@ -767,7 +834,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
         jw.armed = true;
         kernels::wait_word(d_join_, jw.value, stream);
     }
-    weighted_sum_row_ptrs(rp, w, K, g_.n_embd, out, stream, shared_out);
+    weighted_sum_row_ptrs(rp, w, K, g_.n_embd, out, stream, shared_out, use_host_sum ? d_host_sum_ : nullptr);
     tier_->mark_gap(st);
     for (int k = 0; k < K; ++k) h_ids_[k] = kIdPending;
     sc_->ids_read = false;
@@ -792,6 +859,16 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     const bool defer_peer_finish =
         p2p_join && shared_out != nullptr && il + 1 < g_.n_layers && tier_->peer_for(tl + 1) == peer;
     if (!defer_peer_finish && peer && !peer->finish(nullptr, err)) return false;
+    if (use_host_sum) {
+        const float* srcs[kMaxK];
+        float ws[kMaxK];
+        for (int j = 0; j < host_cnt; ++j) {
+            const int k = host_idx[j];
+            srcs[j] = h_rows_ + (size_t) k * g_.n_embd;
+            ws[j] = h_w_[k];
+        }
+        kernels::cpu::weighted_sum_rows_f32(h_host_sum_, srcs, ws, host_cnt, g_.n_embd);
+    }
     jw.raise();
     tier_->pump(-1, 3);
     return overlap_ok;

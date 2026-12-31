@@ -180,5 +180,8 @@ void q2_0_gguf_rows_multi_avx2(const uint8_t*, size_t, int, const ActQ* const*, 
 }
 void act_quant_q8_1(const float*, int, ActQ&) { absent("act_quant_q8_1"); }
 void act_quant_q8_1_avx2(const float*, int, ActQ&) { absent("act_quant_q8_1_avx2"); }
+void weighted_sum_rows_f32_avx2(float*, const float* const*, const float*, int, int) noexcept {
+    absent("weighted_sum_rows_f32_avx2");
+}
 
 }  // namespace basalt::kernels::cpu

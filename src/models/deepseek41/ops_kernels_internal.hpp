@@ -124,6 +124,8 @@ struct CardScratch {
     float* ex_rows = nullptr;
     ExpertPlan* h_plan = nullptr;
     int32_t *h_ids = nullptr, *d_ids_host = nullptr;
+    float *h_w = nullptr, *d_w_host = nullptr;
+    float *h_host_sum = nullptr, *d_host_sum = nullptr;
     uint32_t *h_join = nullptr, *d_join = nullptr;   // the word a layer's weighted sum waits for (mapped)
     uint32_t* d_peer_join = nullptr;                 // on-card completion word signaled via P2P (tail of ex_rows)
     uint32_t join_seq = 0;                           // the value h_join was last armed with
@@ -283,8 +285,8 @@ public:
     bool stage_rows(int T, const float* x, void* stream, std::string& err) override;
     void set_staged_act(const float* x) override { staged_x_ = x; }
 
-    void stage_ids(int T, const int32_t* ids, void* stream) override {
-        copy_words(ids, d_ids_host_, T * g_.n_used, stream);   // after the rows: the host goes on once all of them landed
+    void stage_ids(int T, const int32_t* ids, const float* w, void* stream) override {
+        copy_ids_and_weights(ids, d_ids_host_, w, d_w_host_, T * g_.n_used, stream);   // after the rows: weights fence before ids
     }
     bool routed_experts(int il, const float* x, const int32_t* ids, const float* w, float* out, void* stream,
                         std::string& err) override;
@@ -361,6 +363,7 @@ private:
     ExpertPlan* h_plan_ = nullptr;
     float *h_x_ = nullptr, *h_rows_ = nullptr, *d_rows_ = nullptr, *d_x_host_ = nullptr;
     int32_t *h_ids_ = nullptr, *h_pos_ = nullptr, *d_ids_host_ = nullptr;
+    float *h_w_ = nullptr, *d_w_host_ = nullptr, *h_host_sum_ = nullptr, *d_host_sum_ = nullptr;
     uint32_t *h_join_ = nullptr, *d_join_ = nullptr, *d_peer_join_ = nullptr;   // weighted-sum join words (mapped host / local VRAM)
     int64_t staged_pos_ = -1;
     std::shared_ptr<core::ExpertTier> tier_;
