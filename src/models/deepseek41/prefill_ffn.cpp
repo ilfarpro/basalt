@@ -134,10 +134,22 @@ bool PrefillFfnImpl::init(std::string& err) {
     const size_t bnd_cap = 2 * (size_t) g_.n_expert + 16;
     // the largest q8 buffer either product reads; xq_tok_ holds the chunk's quantized inputs once per layer.
     // For STQ/EXL3 packs xq1_/xq2_ also double as the FP16 activation buffers for kStqChunkRows rows.
-    const size_t xq1_bytes = std::max<size_t>(mmq::q8_bytes((int64_t) R, g_.n_embd),
-                                              has_stq_ ? (size_t) kStqChunkRows * n * 2 : 0);
-    const size_t xq2_bytes = std::max<size_t>(mmq::q8_bytes((int64_t) R, g_.n_ff_exp),
-                                              has_stq_ ? (size_t) kStqChunkRows * ff * 2 : 0);
+    bool has_fitq_shexp = false;
+    const int64_t sh_nf = (int64_t) g_.n_ff_exp * std::max(g_.n_shared, 1);
+    for (int il = 0; il < g_.n_layers && !has_fitq_shexp; ++il) {
+        for (const char* s : {"ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"}) {
+            if (const DevTensor* t = m_.tensor(il, s); t && kernels::cpu::fitq_dense_supported(t->type)) {
+                has_fitq_shexp = true;
+                break;
+            }
+        }
+    }
+    const size_t xq1_bytes = std::max<size_t>({mmq::q8_bytes((int64_t) R, g_.n_embd),
+                                               has_stq_ ? (size_t) kStqChunkRows * n * 2 : 0,
+                                               has_fitq_shexp ? kernels::fitq_dense_scratch_bytes(g_.n_embd, kSharedRows) : 0});
+    const size_t xq2_bytes = std::max<size_t>({mmq::q8_bytes((int64_t) R, g_.n_ff_exp),
+                                               has_stq_ ? (size_t) kStqChunkRows * ff * 2 : 0,
+                                               has_fitq_shexp ? kernels::fitq_dense_scratch_bytes(sh_nf, kSharedRows) : 0});
     const size_t xq_tok_bytes = std::max<size_t>(mmq::q8_bytes((int64_t) cap_, g_.n_embd),
                                                  has_iq_ ? iq::act_bytes((int64_t) cap_, g_.n_embd) : 0);
     bool ok = dev(xq1_, xq1_bytes) && dev(xq2_, xq2_bytes) &&
@@ -700,7 +712,11 @@ bool PrefillFfnImpl::shared(int il, int T, const float* x, float* out, void* str
     }
     const int n = g_.n_embd, nf = g_.n_ff_exp * std::max(g_.n_shared, 1);
     namespace mmq = basalt::prefill::mmq;
-    if (!mmq::fits(gt->type, nf) || !mmq::fits(up->type, nf) || !mmq::fits(dn->type, n)) {
+    const bool gt_fq = kernels::cpu::fitq_dense_supported(gt->type);
+    const bool up_fq = kernels::cpu::fitq_dense_supported(up->type);
+    const bool dn_fq = kernels::cpu::fitq_dense_supported(dn->type);
+    if ((!gt_fq && !mmq::fits(gt->type, nf)) || (!up_fq && !mmq::fits(up->type, nf)) ||
+        (!dn_fq && !mmq::fits(dn->type, n))) {
         err = "deepseek41: the prompt MMQ path does not cover a shared expert format of this pack";
         return false;
     }
@@ -709,24 +725,40 @@ bool PrefillFfnImpl::shared(int il, int T, const float* x, float* out, void* str
     // the three dense products over sub-chunks of kSharedRows tokens
     for (int t0 = 0; t0 < T; t0 += kSharedRows) {
         const int nc = std::min(kSharedRows, T - t0);
+        const float* xt = x + (size_t) t0 * n;
+        float* yt = out + (size_t) t0 * n;
         const int32_t b[2] = {0, nc};
-        put_words(b, sbnd_, 2, stream);
-        mmq::quantize(x + (size_t) t0 * n, nullptr, xq1_, gt->type, n, n, nc, stream);
-        dense(gt, nf, n, xq1_, nc, sg, stream);
-        if (up->type != gt->type) mmq::quantize(x + (size_t) t0 * n, nullptr, xq1_, up->type, n, n, nc, stream);
-        dense(up, nf, n, xq1_, nc, su, stream);
+        if (!gt_fq || !up_fq || !dn_fq) put_words(b, sbnd_, 2, stream);
+        if (gt_fq) {
+            kernels::fitq_dense_gemm(gt->type, gt->fitq_hdr, gt->ptr, xt, sg, n, nf, nc, xq1_, stream);
+        } else {
+            mmq::quantize(xt, nullptr, xq1_, gt->type, n, n, nc, stream);
+            dense(gt, nf, n, xq1_, nc, sg, stream);
+        }
+        if (up_fq) {
+            kernels::fitq_dense_gemm(up->type, up->fitq_hdr, up->ptr, xt, su, n, nf, nc, xq1_, stream);
+        } else {
+            if (gt_fq || up->type != gt->type) mmq::quantize(xt, nullptr, xq1_, up->type, n, n, nc, stream);
+            dense(up, nf, n, xq1_, nc, su, stream);
+        }
         if (ops_) {
-            ops_->adapt_chunk(il, At::Gate, x + (size_t) t0 * n, sg, nc, stream);
-            ops_->adapt_chunk(il, At::Up, x + (size_t) t0 * n, su, nc, stream);
+            ops_->adapt_chunk(il, At::Gate, xt, sg, nc, stream);
+            ops_->adapt_chunk(il, At::Up, xt, su, nc, stream);
         }
-        mmq::swiglu_clamped_quantize(sg, su, xq2_, dn->type, nc, nf, g_.clamp_shexp[(size_t) il], stream);
-        dense(dn, n, nf, xq2_, nc, out + (size_t) t0 * n, stream);
-        if (ops_ && ops_->adapts_chunk(il, At::Down)) {   // the hidden rows in FP32, behind gate and up (gu_ holds a launch's expert rows)
-            float* h = su + (size_t) kSharedRows * nf;
+        float* h = su + (size_t) kSharedRows * nf;
+        if (dn_fq) {
             kernels::swiglu_clamped(sg, su, g_.clamp_shexp[(size_t) il], h, nc, nf, nf, stream);
-            ops_->adapt_chunk(il, At::Down, h, out + (size_t) t0 * n, nc, stream);
+            kernels::fitq_dense_gemm(dn->type, dn->fitq_hdr, dn->ptr, h, yt, nf, n, nc, xq2_, stream);
+            if (ops_ && ops_->adapts_chunk(il, At::Down)) ops_->adapt_chunk(il, At::Down, h, yt, nc, stream);
+        } else {
+            mmq::swiglu_clamped_quantize(sg, su, xq2_, dn->type, nc, nf, g_.clamp_shexp[(size_t) il], stream);
+            dense(dn, n, nf, xq2_, nc, yt, stream);
+            if (ops_ && ops_->adapts_chunk(il, At::Down)) {   // the hidden rows in FP32, behind gate and up (gu_ holds a launch's expert rows)
+                kernels::swiglu_clamped(sg, su, g_.clamp_shexp[(size_t) il], h, nc, nf, nf, stream);
+                ops_->adapt_chunk(il, At::Down, h, yt, nc, stream);
+            }
         }
-        if (ops_) ops_->adapt_chunk(il, At::DownAfter, out + (size_t) t0 * n, out + (size_t) t0 * n, nc, stream);
+        if (ops_) ops_->adapt_chunk(il, At::DownAfter, yt, yt, nc, stream);
     }
     return true;
 }
