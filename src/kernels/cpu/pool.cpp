@@ -751,10 +751,17 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     }
     if (fused_stq_ || fused_fitq_) {
         // gate and up apart doubles the gate/up tasks; the down rows in parts of about kStqDownRows rows, cut at 32
-        // (two pair-major bands), so part_row_gran gives the last fused_tail_ parts a single cut
+        // (two pair-major bands). For larger FITQ 2.0 batches (nb >= 4, e.g. spec decode), align down parts to whole
+        // 128-row Hadamard blocks and scale part count with tpt so out_left never bounces across CCDs.
         fused_gu_parts_ *= 2;
-        fused_d_gran_ = 32;
-        fused_d_parts_ = (int) f.n_embd / kStqDownRows;
+        if (fused_fitq_ && nb >= 4) {
+            fused_d_gran_ = kFitqHad;
+            const int d_blks = (int) f.n_embd / kFitqHad;
+            fused_d_parts_ = (std::min)(d_blks, (std::max)(1, (int) std::lround(tpt * threads * (1.0 - gu_share) / nb)));
+        } else {
+            fused_d_gran_ = 32;
+            fused_d_parts_ = (int) f.n_embd / kStqDownRows;
+        }
         for (int e = 0; e < nb; ++e) {
             FusedBlocks& fb = fused_blocks_[(size_t) e];
             fb.blocks_left.store((int) f.n_ff / kExl3Had, std::memory_order_relaxed);

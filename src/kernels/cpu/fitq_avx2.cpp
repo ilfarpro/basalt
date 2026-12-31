@@ -1,5 +1,6 @@
 // src/kernels/cpu/fitq_avx2.cpp - FITQ 2.0 AVX2 kernels (no VNNI required, tuned for Zen 3 / EPYC 7443).
-// Vectorizes ring state extraction, weight decode, and fused dot across all 15 codes (fq0p5..fq6) and plain8.
+// Vectorizes ring state extraction via 16-byte vpshufb across all 15 codes (fq0p5..fq6) and plain8,
+// with full-width V=8/V=16 decoding and zero-spill streaming reductions.
 // Bit-identical to fitq_cpu.cpp scalar reference on every code.
 #include "basalt/kernels/cpu/fitq_cpu.hpp"
 #include "basalt/platform/compiler.hpp"
@@ -61,77 +62,162 @@ BASALT_FORCEINLINE void fwht128_avx2(__m256 r[16]) noexcept {
     for (int i = 0; i < 16; ++i) r[i] = _mm256_mul_ps(r[i], scale);
 }
 
-// Per-group (g in 0..7) state-extract tables: every step in group g maps into an 8-word window.
-// For g == 0, the window is stacked as {w[wc-1], w[0], w[1], ...}; for g >= 1 it starts at w[base].
-struct GroupTab {
+// Unified 16-byte vpshufb state-extraction table for all 15 codes (fq0p5..fq6).
+// Every 8 consecutive steps fit in a single 16-byte (4-word) window:
+//   - wrap == true  (g == 0 && wc > 4): window is {w[wc-1], w[0], w[1], w[2]} via alignr.
+//   - wrap == false (all other groups): window is {w[base], w[base+1], w[base+2], w[base+3]}.
+enum ExtractKind : int {
+    kExtByte32 = 0,   // L=32, all 8 steps byte-aligned (single vpshufb)
+    kExtShift32 = 1,  // L=32, arbitrary bit shifts (2x vpshufb + sllv + srlv + or)
+    kExtShift24 = 2,  // L=24, arbitrary bit shifts (1x vpshufb + sllv + srli 8)
+};
+
+struct Shuf4Group {
     int base;
-    alignas(32) int32_t hi[8], lo[8], shl[8], shr[8];
+    bool wrap;
+    alignas(32) int8_t shuf_hi[32];
+    alignas(32) int8_t shuf_lo[32];
+    alignas(32) int32_t shl[8];
+    alignas(32) int32_t shr[8];
 };
 
-struct CodeTab {
+struct Shuf4Tab {
     int wc;
-    GroupTab g[8];
+    int n_groups;
+    Shuf4Group g[8];
 };
 
-CodeTab build_code_tab(int idx) {
+Shuf4Tab build_shuf4_tab(int idx) {
     const FitqCodeDesc& c = kFitqCodes[idx];
     const int n_steps = 256 / c.V;
     const int wc = (n_steps * c.kS_c + 31) / 32;
     const int B = n_steps * c.kS_c;
-    const int per_g = n_steps / 8;  // 8 for V=4, 4 for V=8, 2 for V=16
-    CodeTab t{};
+    const int n_bytes = wc * 4;
+    const int n_groups = n_steps / 8;  // 8 for V=4, 4 for V=8, 2 for V=16
+    Shuf4Tab t{};
     t.wc = wc;
-    for (int g = 0; g < 8; ++g) {
-        GroupTab& gt = t.g[g];
+    t.n_groups = n_groups;
+    for (int g = 0; g < n_groups; ++g) {
+        Shuf4Group& sg = t.g[g];
+        const bool wrap = (g == 0 && wc > 4);
+        sg.wrap = wrap;
         int min_wi = wc;
-        for (int j = 0; j < per_g; ++j) {
-            const int step = g * per_g + j;
-            int s0 = (step + 1) * c.kS_c - c.L;
-            if (s0 < 0) s0 += B;
-            const int wi = s0 >> 5;
-            if (g > 0 && wi < min_wi) min_wi = wi;
+        if (!wrap && wc > 4) {
+            for (int j = 0; j < 8; ++j) {
+                const int step = g * 8 + j;
+                int s0 = (step + 1) * c.kS_c - c.L;
+                if (s0 < 0) s0 += B;
+                const int wi = s0 >> 5;
+                if (wi < min_wi) min_wi = wi;
+            }
+            sg.base = std::max(0, std::min(min_wi, wc - 4));
+        } else {
+            sg.base = 0;
         }
-        gt.base = (g == 0) ? 0 : std::max(0, std::min(min_wi, wc - 8));
-        for (int j = 0; j < per_g; ++j) {
-            const int step = g * per_g + j;
+        auto le_idx = [&](int b_msb) -> int8_t {
+            if (b_msb >= n_bytes) b_msb -= n_bytes;
+            const int wi = b_msb >> 2;
+            const int wb = b_msb & 3;
+            const int ww = wrap ? ((wi == wc - 1) ? 0 : (wi + 1)) : (wi - sg.base);
+            return (int8_t) (ww * 4 + (3 - wb));
+        };
+        std::memset(sg.shuf_hi, -1, sizeof(sg.shuf_hi));
+        std::memset(sg.shuf_lo, -1, sizeof(sg.shuf_lo));
+        for (int j = 0; j < 8; ++j) {
+            const int step = g * 8 + j;
             int s0 = (step + 1) * c.kS_c - c.L;
             if (s0 < 0) s0 += B;
-            const int wi = s0 >> 5, off = s0 & 31;
-            const int lwi = (wi + 1 < wc) ? (wi + 1) : 0;
-            const bool drop_lo = (off == 0) || (c.L == 24 && off <= 8);
-            const int hi_i = (g == 0) ? ((wi == wc - 1) ? 0 : (wi + 1)) : (wi - gt.base);
-            const int lo_i = drop_lo ? hi_i : ((g == 0) ? ((lwi == wc - 1) ? 0 : (lwi + 1)) : (lwi - gt.base));
-            gt.hi[j] = hi_i;
-            gt.lo[j] = lo_i;
-            gt.shl[j] = off;
-            gt.shr[j] = 32 - off;
+            const int byte0 = s0 >> 3;
+            const int bit_off = s0 & 7;
+            if (c.L == 32) {
+                sg.shuf_hi[4 * j + 3] = le_idx(byte0);
+                sg.shuf_hi[4 * j + 2] = le_idx(byte0 + 1);
+                sg.shuf_hi[4 * j + 1] = le_idx(byte0 + 2);
+                sg.shuf_hi[4 * j + 0] = le_idx(byte0 + 3);
+                if (bit_off == 0) {
+                    sg.shl[j] = 0;
+                    sg.shr[j] = 8;
+                } else {
+                    sg.shuf_lo[4 * j + 0] = le_idx(byte0 + 4);
+                    sg.shl[j] = bit_off;
+                    sg.shr[j] = 8 - bit_off;
+                }
+            } else {  // L == 24
+                sg.shuf_hi[4 * j + 3] = le_idx(byte0);
+                sg.shuf_hi[4 * j + 2] = le_idx(byte0 + 1);
+                sg.shuf_hi[4 * j + 1] = le_idx(byte0 + 2);
+                sg.shuf_hi[4 * j + 0] = (bit_off == 0) ? (int8_t) -1 : le_idx(byte0 + 3);
+                sg.shl[j] = bit_off;
+                sg.shr[j] = 0;
+            }
         }
     }
     return t;
 }
 
-const CodeTab& code_tab(int idx) {
-    static const CodeTab tabs[kFitqCodeCount] = {
-        build_code_tab(0),  build_code_tab(1),  build_code_tab(2),  build_code_tab(3),  build_code_tab(4),
-        build_code_tab(5),  build_code_tab(6),  build_code_tab(7),  build_code_tab(8),  build_code_tab(9),
-        build_code_tab(10), build_code_tab(11), build_code_tab(12), build_code_tab(13), build_code_tab(14),
+const Shuf4Tab& shuf4_tab(int idx) {
+    static const Shuf4Tab tabs[kFitqCodeCount] = {
+        build_shuf4_tab(0),  build_shuf4_tab(1),  build_shuf4_tab(2),  build_shuf4_tab(3),  build_shuf4_tab(4),
+        build_shuf4_tab(5),  build_shuf4_tab(6),  build_shuf4_tab(7),  build_shuf4_tab(8),  build_shuf4_tab(9),
+        build_shuf4_tab(10), build_shuf4_tab(11), build_shuf4_tab(12), build_shuf4_tab(13), build_shuf4_tab(14),
     };
-    return tabs[idx];
+    const unsigned u = (unsigned) idx;
+    return tabs[u < (unsigned) kFitqCodeCount ? u : 0u];
 }
 
-BASALT_FORCEINLINE __m256i load_win8(const uint32_t* w, int wc, int g, int base) noexcept {
-    if (g == 0) {
-        if (wc >= 8) {
-            const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w));
-            const __m256i sh = _mm256_permutevar8x32_epi32(v, _mm256_setr_epi32(0, 0, 1, 2, 3, 4, 5, 6));
-            return _mm256_blend_epi32(sh, _mm256_set1_epi32((int) w[wc - 1]), 0x01);
-        }
-        alignas(32) uint32_t w8[8] = {w[wc - 1]};
-        const int n = std::min(7, wc - 1);
-        std::memcpy(w8 + 1, w, (size_t) n * 4u);
-        return _mm256_load_si256(reinterpret_cast<const __m256i*>(w8));
+// Compile-time shuffle masks for V=4 byte-aligned codes (kS_c=8, L=32, wc=16: fq2, fq3, fq4, fq5, fq6).
+// Zero table loads and single shared mask across g=0..6.
+enum Byte8Pos : int { kB8First = 0, kB8Mid = 1, kB8Last = 2 };
+
+template<int Pos>
+BASALT_FORCEINLINE __m256i extract_byte8(const uint32_t* w, int g) noexcept {
+    __m128i w4;
+    __m256i shuf;
+    if constexpr (Pos == kB8First) {
+        w4 = _mm_set_epi32(0, (int) w[1], (int) w[0], (int) w[15]);
+        shuf = _mm256_setr_epi8(
+            7, 0, 1, 2, 6, 7, 0, 1, 5, 6, 7, 0, 4, 5, 6, 7,
+            11, 4, 5, 6, 10, 11, 4, 5, 9, 10, 11, 4, 8, 9, 10, 11);
+    } else if constexpr (Pos == kB8Mid) {
+        w4 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w + 2 * g - 1));
+        shuf = _mm256_setr_epi8(
+            7, 0, 1, 2, 6, 7, 0, 1, 5, 6, 7, 0, 4, 5, 6, 7,
+            11, 4, 5, 6, 10, 11, 4, 5, 9, 10, 11, 4, 8, 9, 10, 11);
+    } else {
+        w4 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w + 12));
+        shuf = _mm256_setr_epi8(
+            11, 4, 5, 6, 10, 11, 4, 5, 9, 10, 11, 4, 8, 9, 10, 11,
+            15, 8, 9, 10, 14, 15, 8, 9, 13, 14, 15, 8, 12, 13, 14, 15);
     }
-    return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + base));
+    return _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(w4), shuf);
+}
+
+template<bool Wrap>
+BASALT_FORCEINLINE __m256i load_w4(const uint32_t* w, int wc, int base) noexcept {
+    __m128i w4;
+    if constexpr (Wrap) {
+        const __m128i head = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w));
+        const __m128i last = _mm_set1_epi32((int) w[wc - 1]);
+        w4 = _mm_alignr_epi8(head, last, 12);  // {w[wc-1], w[0], w[1], w[2]}
+    } else {
+        w4 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w + base));
+    }
+    return _mm256_broadcastsi128_si256(w4);
+}
+
+template<int Kind, bool Wrap>
+BASALT_FORCEINLINE __m256i extract_st(const uint32_t* w, int wc, int base, __m256i sh_hi, __m256i sh_lo,
+                                      __m256i shl, __m256i shr) noexcept {
+    const __m256i wv = load_w4<Wrap>(w, wc, base);
+    const __m256i hi = _mm256_shuffle_epi8(wv, sh_hi);
+    if constexpr (Kind == kExtByte32) {
+        return hi;
+    } else if constexpr (Kind == kExtShift24) {
+        return _mm256_srli_epi32(_mm256_sllv_epi32(hi, shl), 8);
+    } else {
+        const __m256i lo = _mm256_shuffle_epi8(wv, sh_lo);
+        return _mm256_or_si256(_mm256_sllv_epi32(hi, shl), _mm256_srlv_epi32(lo, shr));
+    }
 }
 
 BASALT_FORCEINLINE __m256i q2_bytes(__m256i x, __m256i k0F) noexcept {
@@ -190,104 +276,6 @@ BASALT_FORCEINLINE __m256i pack_v4_state(const uint32_t* w, int wc, int g, __m25
     }
 }
 
-// Byte-aligned vpshufb state extraction for V=4, kS_c=8, L=32 (wc=16: fq2, fq3, fq4, fq5, fq6).
-template<int Mode, int FBits>
-BASALT_FORCEINLINE __m256i decode_v4_group_byte8(const uint32_t* w, int g, __m256i k0, __m256i k1) noexcept {
-    __m128i w4;
-    __m256i shuf;
-    if (g == 0) {
-        w4 = _mm_set_epi32(0, (int) w[1], (int) w[0], (int) w[15]);
-        shuf = _mm256_setr_epi8(
-            7, 0, 1, 2, 6, 7, 0, 1, 5, 6, 7, 0, 4, 5, 6, 7,
-            11, 4, 5, 6, 10, 11, 4, 5, 9, 10, 11, 4, 8, 9, 10, 11);
-    } else if (g < 7) {
-        w4 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w + 2 * g - 1));
-        shuf = _mm256_setr_epi8(
-            7, 0, 1, 2, 6, 7, 0, 1, 5, 6, 7, 0, 4, 5, 6, 7,
-            11, 4, 5, 6, 10, 11, 4, 5, 9, 10, 11, 4, 8, 9, 10, 11);
-    } else {
-        w4 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w + 12));
-        shuf = _mm256_setr_epi8(
-            11, 4, 5, 6, 10, 11, 4, 5, 9, 10, 11, 4, 8, 9, 10, 11,
-            15, 8, 9, 10, 14, 15, 8, 9, 13, 14, 15, 8, 12, 13, 14, 15);
-    }
-    const __m256i st = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(w4), shuf);
-    return pack_v4_state<Mode, FBits>(w, 16, g, st, k0, k1);
-}
-
-template<int Mode, int FBits, int L>
-BASALT_FORCEINLINE __m256i decode_v4_group(const uint32_t* w, int wc, int g, int base, __m256i hi_i, __m256i lo_i,
-                                           __m256i shl, __m256i shr, __m256i k0, __m256i k1) noexcept {
-    const __m256i v8 = load_win8(w, wc, g, base);
-    const __m256i hi = _mm256_permutevar8x32_epi32(v8, hi_i);
-    const __m256i lo = _mm256_permutevar8x32_epi32(v8, lo_i);
-    __m256i st = _mm256_or_si256(_mm256_sllv_epi32(hi, shl), _mm256_srlv_epi32(lo, shr));
-    if constexpr (L == 24) st = _mm256_srli_epi32(st, 8);
-    return pack_v4_state<Mode, FBits>(w, wc, g, st, k0, k1);
-}
-
-template<int Mode>
-BASALT_FORCEINLINE __m256i decode_v8_group(const uint32_t* w, int wc, int g, int base, __m256i hi_i, __m256i lo_i,
-                                           __m256i shl, __m256i shr, __m256i k0, __m256i k1) noexcept {
-    const __m256i k0F = _mm256_set1_epi32(0x0F0F0F0Fu);
-    const __m256i v8 = load_win8(w, wc, g, base);
-    const __m256i hi = _mm256_permutevar8x32_epi32(v8, hi_i);
-    const __m256i lo = _mm256_permutevar8x32_epi32(v8, lo_i);
-    const __m256i st = _mm256_or_si256(_mm256_sllv_epi32(hi, shl), _mm256_srlv_epi32(lo, shr));
-    const __m128i s4 = _mm256_castsi256_si128(st);
-    const __m128i A = _mm_mullo_epi32(s4, _mm256_castsi256_si128(k0));
-    const __m128i mF = _mm256_castsi256_si128(k0F);
-    __m128i w0, w1;
-    if constexpr (Mode == kFitqModeU4V8) {
-        w0 = _mm_and_si128(A, mF);
-        w1 = _mm_and_si128(_mm_srli_epi32(A, 4), mF);
-    } else {
-        const __m128i Bw = _mm_mullo_epi32(s4, _mm256_castsi256_si128(k1));
-        w0 = _mm_add_epi8(_mm_and_si128(A, mF), _mm_and_si128(_mm_srli_epi32(A, 4), mF));
-        w1 = _mm_add_epi8(_mm_and_si128(Bw, mF), _mm_and_si128(_mm_srli_epi32(Bw, 4), mF));
-    }
-    return _mm256_set_m128i(_mm_unpackhi_epi32(w0, w1), _mm_unpacklo_epi32(w0, w1));
-}
-
-template<int Mode>
-BASALT_FORCEINLINE __m256i decode_v16_group(const uint32_t* w, int wc, int g, const GroupTab& gt) noexcept {
-    uint32_t win[8] = {};
-    if (g == 0) {
-        win[0] = w[wc - 1];
-        std::memcpy(win + 1, w, (size_t) std::min(7, wc - 1) * 4u);
-    } else {
-        std::memcpy(win, w + gt.base, (size_t) std::min(8, wc - gt.base) * 4u);
-    }
-    const __m128i sh = _mm_setr_epi32(0, 2, 4, 6);
-    const __m128i m3 = _mm_set1_epi32(0x03030303u);
-    auto one_row = [&](int j, int ph) -> __m128i {
-        const int off = gt.shl[j];
-        const uint32_t hi = win[gt.hi[j]], lo = win[gt.lo[j]];
-        const uint32_t st = (off == 0) ? hi : ((hi << off) | (lo >> (32 - off)));
-        uint32_t A = st * kFitqK0[ph];
-        if constexpr (Mode == kFitqModeV16Tern) A = A - ((A >> 1) & 0x55555555u);
-        return _mm_and_si128(_mm_srlv_epi32(_mm_set1_epi32((int) A), sh), m3);
-    };
-    return _mm256_set_m128i(one_row(1, (2 * g + 1) & 3), one_row(0, (2 * g) & 3));
-}
-
-// Reduce 8 groups where blk[g] holds row 2*g in low 128b (4 partial sums) and row 2*g+1 in high 128b.
-BASALT_FORCEINLINE void reduce8_pairs(const __m256i (&x)[8], __m256i& lo, __m256i& hi) noexcept {
-    __m256i q[2];
-    for (int h = 0; h < 2; ++h) {
-        const __m256i* y = x + 4 * h;
-        const __m256i b01 = _mm256_add_epi32(_mm256_unpacklo_epi32(y[0], y[1]), _mm256_unpackhi_epi32(y[0], y[1]));
-        const __m256i b23 = _mm256_add_epi32(_mm256_unpacklo_epi32(y[2], y[3]), _mm256_unpackhi_epi32(y[2], y[3]));
-        q[h] = _mm256_add_epi32(_mm256_unpacklo_epi64(b01, b23), _mm256_unpackhi_epi64(b01, b23));
-    }
-    const __m256i ev = _mm256_permute2x128_si256(q[0], q[1], 0x20);
-    const __m256i od = _mm256_permute2x128_si256(q[0], q[1], 0x31);
-    const __m256i p0 = _mm256_unpacklo_epi32(ev, od);
-    const __m256i p1 = _mm256_unpackhi_epi32(ev, od);
-    lo = _mm256_permute2x128_si256(p0, p1, 0x20);
-    hi = _mm256_permute2x128_si256(p0, p1, 0x31);
-}
-
 BASALT_FORCEINLINE void prefetch_next(const uint32_t* wb, const uint32_t* bp, int b, int n_blocks, int band,
                                       int band_end, size_t band_w, size_t blk_w) noexcept {
     const uint32_t* pf = (b + 1 < n_blocks) ? (bp + blk_w) : (band + 1 < band_end ? wb + band_w : nullptr);
@@ -298,10 +286,271 @@ BASALT_FORCEINLINE void prefetch_next(const uint32_t* wb, const uint32_t* bp, in
     }
 }
 
-template<int NT, bool XorS8, typename DecodeFn>
-BASALT_FORCEINLINE void run_rows_nt(int W, const uint32_t* w, const float* s_row, float unit, float c_eff, int n_in,
-                                    const FitqAct* const* a, float* const* out, int r0, int r1, const CodeTab& tab,
-                                    DecodeFn&& decode) {
+BASALT_FORCEINLINE __m256i pair_sum_i32(__m256i a, __m256i b) noexcept {
+    return _mm256_add_epi32(_mm256_unpacklo_epi32(a, b), _mm256_unpackhi_epi32(a, b));
+}
+
+BASALT_FORCEINLINE __m256i quad_sum_i32(__m256i a, __m256i b) noexcept {
+    return _mm256_add_epi32(_mm256_unpacklo_epi64(a, b), _mm256_unpackhi_epi64(a, b));
+}
+
+template<int Mode, int FBits, int Kind, int Pos>
+BASALT_FORCEINLINE __m256i v4_decode_one(const uint32_t* p, int wc, int g, const Shuf4Group& sg,
+                                         __m256i k0, __m256i k1) noexcept {
+    __m256i st;
+    if constexpr (Kind == kExtByte32) {
+        st = extract_byte8<Pos>(p, g);
+    } else {
+        const __m256i sh_hi = _mm256_load_si256(reinterpret_cast<const __m256i*>(sg.shuf_hi));
+        const __m256i sh_lo = (Kind == kExtShift32)
+            ? _mm256_load_si256(reinterpret_cast<const __m256i*>(sg.shuf_lo))
+            : _mm256_setzero_si256();
+        const __m256i shl = _mm256_load_si256(reinterpret_cast<const __m256i*>(sg.shl));
+        const __m256i shr = (Kind == kExtShift32)
+            ? _mm256_load_si256(reinterpret_cast<const __m256i*>(sg.shr))
+            : _mm256_setzero_si256();
+        st = extract_st<Kind, Pos == kB8First>(p, wc, sg.base, sh_hi, sh_lo, shl, shr);
+    }
+    return pack_v4_state<Mode, FBits>(p, (Kind == kExtByte32) ? 16 : wc, g, st, k0, k1);
+}
+
+// One group g (8 steps = 2 rows per lane half) of V=4 across all 8 tiles in a 128-wide block.
+// Wrap and Byte8Pos are hoisted out of the tk=0..7 loop so there are zero branches in the inner loop.
+template<int NT, int Mode, int FBits, int Kind, bool XorS8, int TileGroup, int Pos>
+BASALT_FORCEINLINE void v4_group_tiles(const uint32_t* bp, int W, int wc, int g, const Shuf4Group& sg,
+                                       __m256i k0, __m256i k1, __m256i kOnes,
+                                       const int8_t* const (&ap)[NT], __m256i (&sum)[NT]) noexcept {
+    const uint32_t* tp = bp;
+    if constexpr (!XorS8 && TileGroup == 4) {
+        // Unsigned max weight <= 30 (fq1p75): 4 * (2 * 30 * 127) = 30,480 < 32,767.
+        for (int tk = 0; tk < 8; tk += 4) {
+            __m256i p[NT];
+            for (int t = 0; t < NT; ++t) p[t] = _mm256_setzero_si256();
+            for (int s = 0; s < 4; ++s, tp += W) {
+                const __m256i qv = v4_decode_one<Mode, FBits, Kind, Pos>(tp, wc, g, sg, k0, k1);
+                for (int t = 0; t < NT; ++t) {
+                    const __m256i av = _mm256_broadcastsi128_si256(
+                        _mm_loadu_si128(reinterpret_cast<const __m128i*>(ap[t] + (tk + s) * 16)));
+                    p[t] = _mm256_add_epi16(p[t], _mm256_maddubs_epi16(qv, av));
+                }
+            }
+            for (int t = 0; t < NT; ++t) sum[t] = _mm256_add_epi32(sum[t], _mm256_madd_epi16(p[t], kOnes));
+        }
+    } else if constexpr (!XorS8 && NT >= 4) {
+        // At NT>=4 keep zero p[NT] live across decode so the inner loop stays register-resident on AVX2.
+        for (int tk = 0; tk < 8; ++tk, tp += W) {
+            const __m256i qv = v4_decode_one<Mode, FBits, Kind, Pos>(tp, wc, g, sg, k0, k1);
+            for (int t = 0; t < NT; ++t) {
+                const __m256i av = _mm256_broadcastsi128_si256(
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(ap[t] + tk * 16)));
+                sum[t] = _mm256_add_epi32(sum[t], _mm256_madd_epi16(_mm256_maddubs_epi16(qv, av), kOnes));
+            }
+        }
+    } else if constexpr (!XorS8) {
+        // Unsigned max weight <= 57 (fq2..fq4p5): 2 * (2 * 57 * 127) = 28,956 < 32,767.
+        for (int tk = 0; tk < 8; tk += 2, tp += 2 * W) {
+            const __m256i qv0 = v4_decode_one<Mode, FBits, Kind, Pos>(tp, wc, g, sg, k0, k1);
+            if constexpr (NT == 1) {
+                const __m256i qv1 = v4_decode_one<Mode, FBits, Kind, Pos>(tp + W, wc, g, sg, k0, k1);
+                const __m256i av0 = _mm256_broadcastsi128_si256(
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(ap[0] + tk * 16)));
+                const __m256i av1 = _mm256_broadcastsi128_si256(
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(ap[0] + (tk + 1) * 16)));
+                const __m256i p = _mm256_add_epi16(_mm256_maddubs_epi16(qv0, av0),
+                                                   _mm256_maddubs_epi16(qv1, av1));
+                sum[0] = _mm256_add_epi32(sum[0], _mm256_madd_epi16(p, kOnes));
+            } else {
+                __m256i p[NT];
+                for (int t = 0; t < NT; ++t) {
+                    const __m256i av0 = _mm256_broadcastsi128_si256(
+                        _mm_loadu_si128(reinterpret_cast<const __m128i*>(ap[t] + tk * 16)));
+                    p[t] = _mm256_maddubs_epi16(qv0, av0);
+                }
+                const __m256i qv1 = v4_decode_one<Mode, FBits, Kind, Pos>(tp + W, wc, g, sg, k0, k1);
+                for (int t = 0; t < NT; ++t) {
+                    const __m256i av1 = _mm256_broadcastsi128_si256(
+                        _mm_loadu_si128(reinterpret_cast<const __m128i*>(ap[t] + (tk + 1) * 16)));
+                    p[t] = _mm256_add_epi16(p[t], _mm256_maddubs_epi16(qv1, av1));
+                    sum[t] = _mm256_add_epi32(sum[t], _mm256_madd_epi16(p[t], kOnes));
+                }
+            }
+        }
+    } else {
+        for (int tk = 0; tk < 8; ++tk, tp += W) {
+            const __m256i qv = v4_decode_one<Mode, FBits, Kind, Pos>(tp, wc, g, sg, k0, k1);
+            const __m256i qa = _mm256_abs_epi8(qv);
+            for (int t = 0; t < NT; ++t) {
+                const __m256i av = _mm256_broadcastsi128_si256(
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(ap[t] + tk * 16)));
+                const __m256i sa = _mm256_sign_epi8(av, qv);
+                sum[t] = _mm256_add_epi32(sum[t], _mm256_madd_epi16(_mm256_maddubs_epi16(qa, sa), kOnes));
+            }
+        }
+    }
+}
+
+template<int NT, int Mode, int FBits, int Kind, bool XorS8, int TileGroup>
+BASALT_FORCEINLINE void v4_run_group(const uint32_t* bp, int W, const Shuf4Tab& tab, int g,
+                                     __m256i k0, __m256i k1, __m256i kOnes,
+                                     const int8_t* const (&ap)[NT], __m256i (&sum)[NT]) noexcept {
+    for (int t = 0; t < NT; ++t) sum[t] = _mm256_setzero_si256();
+    if (g == 0) {
+        v4_group_tiles<NT, Mode, FBits, Kind, XorS8, TileGroup, kB8First>(
+            bp, W, tab.wc, g, tab.g[g], k0, k1, kOnes, ap, sum);
+    } else if (g < 7) {
+        v4_group_tiles<NT, Mode, FBits, Kind, XorS8, TileGroup, kB8Mid>(
+            bp, W, tab.wc, g, tab.g[g], k0, k1, kOnes, ap, sum);
+    } else {
+        v4_group_tiles<NT, Mode, FBits, Kind, XorS8, TileGroup, kB8Last>(
+            bp, W, tab.wc, g, tab.g[g], k0, k1, kOnes, ap, sum);
+    }
+}
+
+template<int NT, int Mode, int FBits, int Kind, bool XorS8, int TileGroup>
+void run_v4_nt(int W, const uint32_t* w, const float* s_row, float unit, float c_eff, int n_in,
+               const FitqAct* const* a, float* const* out, int r0, int r1, const Shuf4Tab& tab) {
+    const int n_blocks = n_in / kFitqHad;
+    const int kt_n = n_in / 16;
+    const size_t band_w = (size_t) kt_n * (size_t) W;
+    const size_t blk_w = (size_t) 8 * (size_t) W;
+    const __m256i kOnes = _mm256_set1_epi16(1);
+    const __m256 kUnit = _mm256_set1_ps(unit);
+    const __m256 kNegC = _mm256_set1_ps(-c_eff);
+    const __m256i k0 = _mm256_setr_epi32((int) kFitqK0[0], (int) kFitqK0[1], (int) kFitqK0[2], (int) kFitqK0[3],
+                                         (int) kFitqK0[0], (int) kFitqK0[1], (int) kFitqK0[2], (int) kFitqK0[3]);
+    const __m256i k1 = _mm256_setr_epi32((int) kFitqK1[0], (int) kFitqK1[1], (int) kFitqK1[2], (int) kFitqK1[3],
+                                         (int) kFitqK1[0], (int) kFitqK1[1], (int) kFitqK1[2], (int) kFitqK1[3]);
+    const int band_end = r1 / 16;
+    for (int band = r0 / 16; band < band_end; ++band) {
+        const uint32_t* wb = w + (size_t) band * band_w;
+        alignas(32) float facc_mem[NT][2][8];
+        for (int t = 0; t < NT; ++t) {
+            _mm256_store_ps(facc_mem[t][0], _mm256_setzero_ps());
+            _mm256_store_ps(facc_mem[t][1], _mm256_setzero_ps());
+        }
+        for (int b = 0; b < n_blocks; ++b) {
+            const uint32_t* bp = wb + (size_t) b * blk_w;
+            prefetch_next(wb, bp, b, n_blocks, band, band_end, band_w, blk_w);
+            const int b_off = b * kFitqHad;
+            const int8_t* ap[NT];
+            for (int t = 0; t < NT; ++t) ap[t] = a[t]->a + b_off;
+            if constexpr (NT >= 4) {
+                // Keep code compact at NT>=4 to avoid register spills and uop-cache pressure.
+                alignas(32) __m256i blk[NT][8];
+                for (int g = 0; g < 8; ++g) {
+                    __m256i s[NT];
+                    v4_run_group<NT, Mode, FBits, Kind, XorS8, TileGroup>(bp, W, tab, g, k0, k1, kOnes, ap, s);
+                    for (int t = 0; t < NT; ++t) blk[t][g] = s[t];
+                }
+                for (int t = 0; t < NT; ++t) {
+                    const __m256i q0 = quad_sum_i32(pair_sum_i32(blk[t][0], blk[t][1]),
+                                                    pair_sum_i32(blk[t][2], blk[t][3]));
+                    const __m256i q1 = quad_sum_i32(pair_sum_i32(blk[t][4], blk[t][5]),
+                                                    pair_sum_i32(blk[t][6], blk[t][7]));
+                    const __m256i ev = _mm256_permute2x128_si256(q0, q1, 0x20);
+                    const __m256i od = _mm256_permute2x128_si256(q0, q1, 0x31);
+                    const __m256i p0 = _mm256_unpacklo_epi32(ev, od);
+                    const __m256i p1 = _mm256_unpackhi_epi32(ev, od);
+                    const __m256i lo = _mm256_permute2x128_si256(p0, p1, 0x20);
+                    const __m256i hi = _mm256_permute2x128_si256(p0, p1, 0x31);
+                    const __m256 sb = _mm256_set1_ps(a[t]->scale[b]);
+                    const __m256 f0 = _mm256_load_ps(facc_mem[t][0]);
+                    const __m256 f1 = _mm256_load_ps(facc_mem[t][1]);
+                    _mm256_store_ps(facc_mem[t][0], _mm256_fmadd_ps(_mm256_cvtepi32_ps(lo), sb, f0));
+                    _mm256_store_ps(facc_mem[t][1], _mm256_fmadd_ps(_mm256_cvtepi32_ps(hi), sb, f1));
+                }
+            } else {
+                // Unroll 4 pairs explicitly: zero branches and zero uninitialized-variable warnings.
+                alignas(32) __m256i q0_buf[NT];
+                alignas(32) __m256i b_buf[NT];
+                __m256i s0[NT], s1[NT];
+                // Pair 0 (g=0, 1)
+                v4_run_group<NT, Mode, FBits, Kind, XorS8, TileGroup>(bp, W, tab, 0, k0, k1, kOnes, ap, s0);
+                v4_run_group<NT, Mode, FBits, Kind, XorS8, TileGroup>(bp, W, tab, 1, k0, k1, kOnes, ap, s1);
+                for (int t = 0; t < NT; ++t) b_buf[t] = pair_sum_i32(s0[t], s1[t]);
+                // Pair 1 (g=2, 3)
+                v4_run_group<NT, Mode, FBits, Kind, XorS8, TileGroup>(bp, W, tab, 2, k0, k1, kOnes, ap, s0);
+                v4_run_group<NT, Mode, FBits, Kind, XorS8, TileGroup>(bp, W, tab, 3, k0, k1, kOnes, ap, s1);
+                for (int t = 0; t < NT; ++t) q0_buf[t] = quad_sum_i32(b_buf[t], pair_sum_i32(s0[t], s1[t]));
+                // Pair 2 (g=4, 5)
+                v4_run_group<NT, Mode, FBits, Kind, XorS8, TileGroup>(bp, W, tab, 4, k0, k1, kOnes, ap, s0);
+                v4_run_group<NT, Mode, FBits, Kind, XorS8, TileGroup>(bp, W, tab, 5, k0, k1, kOnes, ap, s1);
+                for (int t = 0; t < NT; ++t) b_buf[t] = pair_sum_i32(s0[t], s1[t]);
+                // Pair 3 (g=6, 7)
+                v4_run_group<NT, Mode, FBits, Kind, XorS8, TileGroup>(bp, W, tab, 6, k0, k1, kOnes, ap, s0);
+                v4_run_group<NT, Mode, FBits, Kind, XorS8, TileGroup>(bp, W, tab, 7, k0, k1, kOnes, ap, s1);
+                for (int t = 0; t < NT; ++t) {
+                    const __m256i q0 = q0_buf[t];
+                    const __m256i q1 = quad_sum_i32(b_buf[t], pair_sum_i32(s0[t], s1[t]));
+                    const __m256i ev = _mm256_permute2x128_si256(q0, q1, 0x20);
+                    const __m256i od = _mm256_permute2x128_si256(q0, q1, 0x31);
+                    const __m256i p0 = _mm256_unpacklo_epi32(ev, od);
+                    const __m256i p1 = _mm256_unpackhi_epi32(ev, od);
+                    const __m256i lo = _mm256_permute2x128_si256(p0, p1, 0x20);
+                    const __m256i hi = _mm256_permute2x128_si256(p0, p1, 0x31);
+                    const __m256 sb = _mm256_set1_ps(a[t]->scale[b]);
+                    const __m256 f0 = _mm256_load_ps(facc_mem[t][0]);
+                    const __m256 f1 = _mm256_load_ps(facc_mem[t][1]);
+                    _mm256_store_ps(facc_mem[t][0], _mm256_fmadd_ps(_mm256_cvtepi32_ps(lo), sb, f0));
+                    _mm256_store_ps(facc_mem[t][1], _mm256_fmadd_ps(_mm256_cvtepi32_ps(hi), sb, f1));
+                }
+            }
+        }
+        const int r_base = band * 16;
+        const __m256 sc0 = _mm256_mul_ps(_mm256_loadu_ps(s_row + r_base), kUnit);
+        const __m256 sc1 = _mm256_mul_ps(_mm256_loadu_ps(s_row + r_base + 8), kUnit);
+        for (int t = 0; t < NT; ++t) {
+            const __m256 bt = _mm256_set1_ps(a[t]->bias_term);
+            const __m256 f0 = _mm256_load_ps(facc_mem[t][0]);
+            const __m256 f1 = _mm256_load_ps(facc_mem[t][1]);
+            _mm256_storeu_ps(out[t] + r_base, _mm256_mul_ps(sc0, _mm256_fmadd_ps(kNegC, bt, f0)));
+            _mm256_storeu_ps(out[t] + r_base + 8, _mm256_mul_ps(sc1, _mm256_fmadd_ps(kNegC, bt, f1)));
+        }
+    }
+}
+
+// Double-width V=8 kernel: decodes 8 steps (4 rows) per AVX2 extract+mul across 4 double-groups.
+template<int NT, int Mode, int Kind, int TileGroup, bool Wrap>
+BASALT_FORCEINLINE void v8_group_tiles(const uint32_t* bp, int W, int wc, int base, __m256i sh_hi, __m256i sh_lo,
+                                       __m256i shl, __m256i shr, __m256i k0, __m256i k1, __m256i kOnes,
+                                       const int8_t* const (&ap)[NT], __m256i (&sum_lo)[NT],
+                                       __m256i (&sum_hi)[NT]) noexcept {
+    const __m256i k0F = _mm256_set1_epi32(0x0F0F0F0Fu);
+    const uint32_t* tp = bp;
+    for (int tk = 0; tk < 8; tk += TileGroup) {
+        __m256i p_lo[NT], p_hi[NT];
+        for (int t = 0; t < NT; ++t) p_lo[t] = p_hi[t] = _mm256_setzero_si256();
+        for (int s = 0; s < TileGroup; ++s, tp += W) {
+            const __m256i st = extract_st<Kind, Wrap>(tp, wc, base, sh_hi, sh_lo, shl, shr);
+            const __m256i A = _mm256_mullo_epi32(st, k0);
+            __m256i w0, w1;
+            if constexpr (Mode == kFitqModeU4V8) {
+                w0 = _mm256_and_si256(A, k0F);
+                w1 = _mm256_and_si256(_mm256_srli_epi32(A, 4), k0F);
+            } else {
+                const __m256i Bw = _mm256_mullo_epi32(st, k1);
+                w0 = q2_bytes(A, k0F);
+                w1 = q2_bytes(Bw, k0F);
+            }
+            const __m256i u_lo = _mm256_unpacklo_epi32(w0, w1);  // [row 4g+0 | row 4g+2]
+            const __m256i u_hi = _mm256_unpackhi_epi32(w0, w1);  // [row 4g+1 | row 4g+3]
+            for (int t = 0; t < NT; ++t) {
+                const __m256i av = _mm256_broadcastsi128_si256(
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(ap[t] + (tk + s) * 16)));
+                p_lo[t] = _mm256_add_epi16(p_lo[t], _mm256_maddubs_epi16(u_lo, av));
+                p_hi[t] = _mm256_add_epi16(p_hi[t], _mm256_maddubs_epi16(u_hi, av));
+            }
+        }
+        for (int t = 0; t < NT; ++t) {
+            sum_lo[t] = _mm256_add_epi32(sum_lo[t], _mm256_madd_epi16(p_lo[t], kOnes));
+            sum_hi[t] = _mm256_add_epi32(sum_hi[t], _mm256_madd_epi16(p_hi[t], kOnes));
+        }
+    }
+}
+
+template<int NT, int Mode, int Kind, int TileGroup>
+void run_v8_nt(int W, const uint32_t* w, const float* s_row, float unit, float c_eff, int n_in,
+               const FitqAct* const* a, float* const* out, int r0, int r1, const Shuf4Tab& tab) {
     const int n_blocks = n_in / kFitqHad;
     const int kt_n = n_in / 16;
     const size_t band_w = (size_t) kt_n * (size_t) W;
@@ -324,51 +573,41 @@ BASALT_FORCEINLINE void run_rows_nt(int W, const uint32_t* w, const float* s_row
             const int b_off = b * kFitqHad;
             const int8_t* ap[NT];
             for (int t = 0; t < NT; ++t) ap[t] = a[t]->a + b_off;
-            __m256i blk[NT][8];
-            for (int g = 0; g < 8; ++g) {
-                const GroupTab& gt = tab.g[g];
-                const __m256i hi_i = _mm256_load_si256(reinterpret_cast<const __m256i*>(gt.hi));
-                const __m256i lo_i = _mm256_load_si256(reinterpret_cast<const __m256i*>(gt.lo));
-                const __m256i shl = _mm256_load_si256(reinterpret_cast<const __m256i*>(gt.shl));
-                const __m256i shr = _mm256_load_si256(reinterpret_cast<const __m256i*>(gt.shr));
-                __m256i sum[NT];
-                for (int t = 0; t < NT; ++t) sum[t] = _mm256_setzero_si256();
-                const uint32_t* tp = bp;
-                if constexpr (!XorS8) {
-                    // For unsigned codes 0..11, max weight <= 57 and |a| <= 127 so 2 * (2 * 57 * 127) = 28,956 < 32,767.
-                    for (int tk = 0; tk < 8; tk += 2, tp += 2 * W) {
-                        const __m256i qv0 = decode(tp, tab.wc, g, gt, hi_i, lo_i, shl, shr, k0, k1);
-                        const __m256i qv1 = decode(tp + W, tab.wc, g, gt, hi_i, lo_i, shl, shr, k0, k1);
-                        for (int t = 0; t < NT; ++t) {
-                            const __m256i av0 = _mm256_broadcastsi128_si256(
-                                _mm_loadu_si128(reinterpret_cast<const __m128i*>(ap[t] + tk * 16)));
-                            const __m256i av1 = _mm256_broadcastsi128_si256(
-                                _mm_loadu_si128(reinterpret_cast<const __m128i*>(ap[t] + (tk + 1) * 16)));
-                            const __m256i p = _mm256_add_epi16(_mm256_maddubs_epi16(qv0, av0),
-                                                               _mm256_maddubs_epi16(qv1, av1));
-                            sum[t] = _mm256_add_epi32(sum[t], _mm256_madd_epi16(p, kOnes));
-                        }
-                    }
+            auto run_v8_group = [&](int gg, __m256i (&sum_lo)[NT], __m256i (&sum_hi)[NT]) noexcept {
+                const Shuf4Group& sg = tab.g[gg];
+                const __m256i sh_hi = _mm256_load_si256(reinterpret_cast<const __m256i*>(sg.shuf_hi));
+                const __m256i sh_lo = (Kind == kExtShift32)
+                    ? _mm256_load_si256(reinterpret_cast<const __m256i*>(sg.shuf_lo))
+                    : _mm256_setzero_si256();
+                const __m256i shl = (Kind == kExtByte32)
+                    ? _mm256_setzero_si256()
+                    : _mm256_load_si256(reinterpret_cast<const __m256i*>(sg.shl));
+                const __m256i shr = (Kind == kExtShift32)
+                    ? _mm256_load_si256(reinterpret_cast<const __m256i*>(sg.shr))
+                    : _mm256_setzero_si256();
+                for (int t = 0; t < NT; ++t) sum_lo[t] = sum_hi[t] = _mm256_setzero_si256();
+                if (gg == 0) {
+                    v8_group_tiles<NT, Mode, Kind, TileGroup, true>(
+                        bp, W, tab.wc, sg.base, sh_hi, sh_lo, shl, shr, k0, k1, kOnes, ap, sum_lo, sum_hi);
                 } else {
-                    for (int tk = 0; tk < 8; ++tk, tp += W) {
-                        const __m256i qv = decode(tp, tab.wc, g, gt, hi_i, lo_i, shl, shr, k0, k1);
-                        const __m256i qa = _mm256_abs_epi8(qv);
-                        for (int t = 0; t < NT; ++t) {
-                            const __m256i av = _mm256_broadcastsi128_si256(
-                                _mm_loadu_si128(reinterpret_cast<const __m128i*>(ap[t] + tk * 16)));
-                            const __m256i sa = _mm256_sign_epi8(av, qv);
-                            sum[t] = _mm256_add_epi32(sum[t], _mm256_madd_epi16(_mm256_maddubs_epi16(qa, sa), kOnes));
-                        }
-                    }
+                    v8_group_tiles<NT, Mode, Kind, TileGroup, false>(
+                        bp, W, tab.wc, sg.base, sh_hi, sh_lo, shl, shr, k0, k1, kOnes, ap, sum_lo, sum_hi);
                 }
-                for (int t = 0; t < NT; ++t) blk[t][g] = sum[t];
-            }
-            for (int t = 0; t < NT; ++t) {
-                __m256i lo, hi;
-                reduce8_pairs(blk[t], lo, hi);
-                const __m256 sb = _mm256_set1_ps(a[t]->scale[b]);
-                facc[t][0] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(lo), sb, facc[t][0]);
-                facc[t][1] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(hi), sb, facc[t][1]);
+            };
+            for (int half = 0; half < 2; ++half) {
+                __m256i slo0[NT], shi0[NT], slo1[NT], shi1[NT];
+                run_v8_group(2 * half, slo0, shi0);
+                run_v8_group(2 * half + 1, slo1, shi1);
+                for (int t = 0; t < NT; ++t) {
+                    const __m256i a_even = pair_sum_i32(slo0[t], shi0[t]);
+                    const __m256i a_odd = pair_sum_i32(slo1[t], shi1[t]);
+                    const __m256i q = quad_sum_i32(a_even, a_odd);
+                    const __m128i ql = _mm256_castsi256_si128(q);
+                    const __m128i qh = _mm256_extracti128_si256(q, 1);
+                    const __m256i row8 = _mm256_set_m128i(_mm_unpackhi_epi64(ql, qh), _mm_unpacklo_epi64(ql, qh));
+                    const __m256 sb = _mm256_set1_ps(a[t]->scale[b]);
+                    facc[t][half] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(row8), sb, facc[t][half]);
+                }
             }
         }
         const int r_base = band * 16;
@@ -382,40 +621,139 @@ BASALT_FORCEINLINE void run_rows_nt(int W, const uint32_t* w, const float* s_row
     }
 }
 
-template<bool XorS8, typename DecodeFn>
-void dispatch_nt(int nt, int W, const uint32_t* w, const float* s_row, float unit, float c_eff, int n_in,
-                 const FitqAct* const* a, float* const* out, int r0, int r1, const CodeTab& tab, DecodeFn&& decode) {
-    if (nt == 1) return run_rows_nt<1, XorS8>(W, w, s_row, unit, c_eff, n_in, a, out, r0, r1, tab, decode);
-    if (nt == 2) return run_rows_nt<2, XorS8>(W, w, s_row, unit, c_eff, n_in, a, out, r0, r1, tab, decode);
-    if (nt == 3) return run_rows_nt<3, XorS8>(W, w, s_row, unit, c_eff, n_in, a, out, r0, r1, tab, decode);
-    if (nt == 4) return run_rows_nt<4, XorS8>(W, w, s_row, unit, c_eff, n_in, a, out, r0, r1, tab, decode);
-    for (int t0 = 0; t0 < nt; t0 += 4) {
-        const int chunk = std::min(4, nt - t0);
-        if (chunk == 4) run_rows_nt<4, XorS8>(W, w, s_row, unit, c_eff, n_in, a + t0, out + t0, r0, r1, tab, decode);
-        else if (chunk == 3) run_rows_nt<3, XorS8>(W, w, s_row, unit, c_eff, n_in, a + t0, out + t0, r0, r1, tab, decode);
-        else if (chunk == 2) run_rows_nt<2, XorS8>(W, w, s_row, unit, c_eff, n_in, a + t0, out + t0, r0, r1, tab, decode);
-        else run_rows_nt<1, XorS8>(W, w, s_row, unit, c_eff, n_in, a + t0, out + t0, r0, r1, tab, decode);
+// Full 256-bit AVX2 V=16 kernel (fq0p5, fq0p75): decodes 8 rows per AVX2 extract+mul.
+// Max int16 accumulator across all 8 tiles = 8 * 4 * 2 * 3 * 127 = 24,384 < 32,767.
+template<int NT, int Mode, int Kind, bool Wrap>
+BASALT_FORCEINLINE void v16_half_tiles(const uint32_t* bp, int W, int wc, int base, __m256i sh_hi, __m256i sh_lo,
+                                       __m256i shl, __m256i shr, __m256i k0, __m256i kOnes,
+                                       const int8_t* const (&ap)[NT], __m256i (&row8)[NT]) noexcept {
+    const __m256i k03 = _mm256_set1_epi32(0x03030303u);
+    const __m256i k55 = _mm256_set1_epi32(0x55555555u);
+    __m256i acc16[NT];
+    for (int t = 0; t < NT; ++t) acc16[t] = _mm256_setzero_si256();
+    const uint32_t* tp = bp;
+    for (int tk = 0; tk < 8; ++tk, tp += W) {
+        const __m256i st = extract_st<Kind, Wrap>(tp, wc, base, sh_hi, sh_lo, shl, shr);
+        __m256i A = _mm256_mullo_epi32(st, k0);
+        if constexpr (Mode == kFitqModeV16Tern) {
+            A = _mm256_sub_epi32(A, _mm256_and_si256(_mm256_srli_epi32(A, 1), k55));
+        }
+        const __m256i d0 = _mm256_and_si256(A, k03);
+        const __m256i d1 = _mm256_and_si256(_mm256_srli_epi32(A, 2), k03);
+        const __m256i d2 = _mm256_and_si256(_mm256_srli_epi32(A, 4), k03);
+        const __m256i d3 = _mm256_and_si256(_mm256_srli_epi32(A, 6), k03);
+        for (int t = 0; t < NT; ++t) {
+            const int32_t* ap4 = reinterpret_cast<const int32_t*>(ap[t] + tk * 16);
+            __m256i s = _mm256_maddubs_epi16(d0, _mm256_set1_epi32(ap4[0]));
+            s = _mm256_add_epi16(s, _mm256_maddubs_epi16(d1, _mm256_set1_epi32(ap4[1])));
+            s = _mm256_add_epi16(s, _mm256_maddubs_epi16(d2, _mm256_set1_epi32(ap4[2])));
+            s = _mm256_add_epi16(s, _mm256_maddubs_epi16(d3, _mm256_set1_epi32(ap4[3])));
+            acc16[t] = _mm256_add_epi16(acc16[t], s);
+        }
+    }
+    for (int t = 0; t < NT; ++t) row8[t] = _mm256_madd_epi16(acc16[t], kOnes);
+}
+
+template<int NT, int Mode, int Kind>
+void run_v16_nt(int W, const uint32_t* w, const float* s_row, float unit, float c_eff, int n_in,
+                const FitqAct* const* a, float* const* out, int r0, int r1, const Shuf4Tab& tab) {
+    const int n_blocks = n_in / kFitqHad;
+    const int kt_n = n_in / 16;
+    const size_t band_w = (size_t) kt_n * (size_t) W;
+    const size_t blk_w = (size_t) 8 * (size_t) W;
+    const __m256i kOnes = _mm256_set1_epi16(1);
+    const __m256 kUnit = _mm256_set1_ps(unit);
+    const __m256 kNegC = _mm256_set1_ps(-c_eff);
+    const __m256i k0 = _mm256_setr_epi32((int) kFitqK0[0], (int) kFitqK0[1], (int) kFitqK0[2], (int) kFitqK0[3],
+                                         (int) kFitqK0[0], (int) kFitqK0[1], (int) kFitqK0[2], (int) kFitqK0[3]);
+    const int band_end = r1 / 16;
+    for (int band = r0 / 16; band < band_end; ++band) {
+        const uint32_t* wb = w + (size_t) band * band_w;
+        __m256 facc[NT][2];
+        for (int t = 0; t < NT; ++t) facc[t][0] = facc[t][1] = _mm256_setzero_ps();
+        for (int b = 0; b < n_blocks; ++b) {
+            const uint32_t* bp = wb + (size_t) b * blk_w;
+            prefetch_next(wb, bp, b, n_blocks, band, band_end, band_w, blk_w);
+            const int b_off = b * kFitqHad;
+            const int8_t* ap[NT];
+            for (int t = 0; t < NT; ++t) ap[t] = a[t]->a + b_off;
+            for (int hh = 0; hh < 2; ++hh) {
+                const Shuf4Group& sg = tab.g[hh];
+                const __m256i sh_hi = _mm256_load_si256(reinterpret_cast<const __m256i*>(sg.shuf_hi));
+                const __m256i sh_lo = (Kind == kExtShift32)
+                    ? _mm256_load_si256(reinterpret_cast<const __m256i*>(sg.shuf_lo))
+                    : _mm256_setzero_si256();
+                const __m256i shl = (Kind == kExtByte32)
+                    ? _mm256_setzero_si256()
+                    : _mm256_load_si256(reinterpret_cast<const __m256i*>(sg.shl));
+                const __m256i shr = (Kind == kExtShift32)
+                    ? _mm256_load_si256(reinterpret_cast<const __m256i*>(sg.shr))
+                    : _mm256_setzero_si256();
+                __m256i row8[NT];
+                if (sg.wrap) {
+                    v16_half_tiles<NT, Mode, Kind, true>(
+                        bp, W, tab.wc, sg.base, sh_hi, sh_lo, shl, shr, k0, kOnes, ap, row8);
+                } else {
+                    v16_half_tiles<NT, Mode, Kind, false>(
+                        bp, W, tab.wc, sg.base, sh_hi, sh_lo, shl, shr, k0, kOnes, ap, row8);
+                }
+                for (int t = 0; t < NT; ++t) {
+                    const __m256 sb = _mm256_set1_ps(a[t]->scale[b]);
+                    facc[t][hh] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(row8[t]), sb, facc[t][hh]);
+                }
+            }
+        }
+        const int r_base = band * 16;
+        const __m256 sc0 = _mm256_mul_ps(_mm256_loadu_ps(s_row + r_base), kUnit);
+        const __m256 sc1 = _mm256_mul_ps(_mm256_loadu_ps(s_row + r_base + 8), kUnit);
+        for (int t = 0; t < NT; ++t) {
+            const __m256 bt = _mm256_set1_ps(a[t]->bias_term);
+            _mm256_storeu_ps(out[t] + r_base, _mm256_mul_ps(sc0, _mm256_fmadd_ps(kNegC, bt, facc[t][0])));
+            _mm256_storeu_ps(out[t] + r_base + 8, _mm256_mul_ps(sc1, _mm256_fmadd_ps(kNegC, bt, facc[t][1])));
+        }
     }
 }
 
-template<int Mode, int FBits, int L, bool XorS8>
-void dispatch_v4(int nt, int W, const uint32_t* w, const float* s_row, float unit, float c_eff, int n_in,
-                 const FitqAct* const* a, float* const* out, int r0, int r1, const CodeTab& tab) {
-    auto dec = [](const uint32_t* tp, int wc, int g, const GroupTab& gt, __m256i hi_i, __m256i lo_i, __m256i shl,
-                  __m256i shr, __m256i k0, __m256i k1) noexcept {
-        return decode_v4_group<Mode, FBits, L>(tp, wc, g, gt.base, hi_i, lo_i, shl, shr, k0, k1);
-    };
-    dispatch_nt<XorS8>(nt, W, w, s_row, unit, c_eff, n_in, a, out, r0, r1, tab, dec);
+template<typename Fn>
+void dispatch_chunks(int nt, Fn&& fn) {
+    if (nt == 1) return fn(std::integral_constant<int, 1>{}, 0);
+    if (nt == 2) return fn(std::integral_constant<int, 2>{}, 0);
+    if (nt == 3) return fn(std::integral_constant<int, 3>{}, 0);
+    if (nt == 4) return fn(std::integral_constant<int, 4>{}, 0);
+    for (int t0 = 0; t0 < nt; t0 += 4) {
+        const int chunk = std::min(4, nt - t0);
+        if (chunk == 4) fn(std::integral_constant<int, 4>{}, t0);
+        else if (chunk == 3) fn(std::integral_constant<int, 3>{}, t0);
+        else if (chunk == 2) fn(std::integral_constant<int, 2>{}, t0);
+        else fn(std::integral_constant<int, 1>{}, t0);
+    }
 }
 
-template<int Mode, int FBits, bool XorS8>
-void dispatch_v4_byte8(int nt, int W, const uint32_t* w, const float* s_row, float unit, float c_eff, int n_in,
-                       const FitqAct* const* a, float* const* out, int r0, int r1, const CodeTab& tab) {
-    auto dec = [](const uint32_t* tp, int, int g, const GroupTab&, __m256i, __m256i, __m256i, __m256i,
-                  __m256i k0, __m256i k1) noexcept {
-        return decode_v4_group_byte8<Mode, FBits>(tp, g, k0, k1);
-    };
-    dispatch_nt<XorS8>(nt, W, w, s_row, unit, c_eff, n_in, a, out, r0, r1, tab, dec);
+template<int Mode, int FBits, int Kind, bool XorS8, int TileGroup = 2>
+void dispatch_v4(int nt, int W, const uint32_t* w, const float* s_row, float unit, float c_eff, int n_in,
+                 const FitqAct* const* a, float* const* out, int r0, int r1, const Shuf4Tab& tab) {
+    dispatch_chunks(nt, [&](auto tag, int t0) {
+        constexpr int NT = decltype(tag)::value;
+        run_v4_nt<NT, Mode, FBits, Kind, XorS8, TileGroup>(W, w, s_row, unit, c_eff, n_in, a + t0, out + t0, r0, r1, tab);
+    });
+}
+
+template<int Mode, int Kind, int TileGroup>
+void dispatch_v8(int nt, int W, const uint32_t* w, const float* s_row, float unit, float c_eff, int n_in,
+                 const FitqAct* const* a, float* const* out, int r0, int r1, const Shuf4Tab& tab) {
+    dispatch_chunks(nt, [&](auto tag, int t0) {
+        constexpr int NT = decltype(tag)::value;
+        run_v8_nt<NT, Mode, Kind, TileGroup>(W, w, s_row, unit, c_eff, n_in, a + t0, out + t0, r0, r1, tab);
+    });
+}
+
+template<int Mode, int Kind>
+void dispatch_v16(int nt, int W, const uint32_t* w, const float* s_row, float unit, float c_eff, int n_in,
+                  const FitqAct* const* a, float* const* out, int r0, int r1, const Shuf4Tab& tab) {
+    dispatch_chunks(nt, [&](auto tag, int t0) {
+        constexpr int NT = decltype(tag)::value;
+        run_v16_nt<NT, Mode, Kind>(W, w, s_row, unit, c_eff, n_in, a + t0, out + t0, r0, r1, tab);
+    });
 }
 
 }  // namespace
@@ -490,38 +828,24 @@ void rows_avx2(int type, const uint8_t* w, const float* s_row, float unit, int n
     }
     const int idx = fitq_code_index(type);
     const FitqCodeDesc& c = kFitqCodes[idx];
-    const CodeTab& tab = code_tab(idx);
+    const Shuf4Tab& tab = shuf4_tab(idx);
     const uint32_t* wu = reinterpret_cast<const uint32_t*>(w);
-    auto v8_fn = [&](auto mode_tag) {
-        constexpr int M = decltype(mode_tag)::value;
-        auto dec = [](const uint32_t* tp, int wc, int g, const GroupTab& gt, __m256i hi_i, __m256i lo_i, __m256i shl,
-                      __m256i shr, __m256i k0, __m256i k1) noexcept {
-            return decode_v8_group<M>(tp, wc, g, gt.base, hi_i, lo_i, shl, shr, k0, k1);
-        };
-        dispatch_nt<false>(nt, c.W, wu, s_row, unit, c_eff, n_in, a, out, r0, r1, tab, dec);
-    };
-    auto v16_fn = [&](auto mode_tag) {
-        constexpr int M = decltype(mode_tag)::value;
-        auto dec = [](const uint32_t* tp, int wc, int g, const GroupTab& gt, __m256i, __m256i, __m256i, __m256i,
-                      __m256i, __m256i) noexcept { return decode_v16_group<M>(tp, wc, g, gt); };
-        dispatch_nt<false>(nt, c.W, wu, s_row, unit, c_eff, n_in, a, out, r0, r1, tab, dec);
-    };
     switch (idx) {
-        case 0:  return v16_fn(std::integral_constant<int, kFitqModeV16Lin>{});
-        case 1:  return v16_fn(std::integral_constant<int, kFitqModeV16Tern>{});
-        case 2:  return v8_fn(std::integral_constant<int, kFitqModeU4V8>{});
+        case 0:  return dispatch_v16<kFitqModeV16Lin, kExtByte32>(nt, c.W, wu, s_row, unit, c_eff, n_in, a, out, r0, r1, tab);
+        case 1:  return dispatch_v16<kFitqModeV16Tern, kExtShift32>(nt, c.W, wu, s_row, unit, c_eff, n_in, a, out, r0, r1, tab);
+        case 2:  return dispatch_v8<kFitqModeU4V8, kExtByte32, 8>(nt, c.W, wu, s_row, unit, c_eff, n_in, a, out, r0, r1, tab);
         case 3:
-        case 4:  return v8_fn(std::integral_constant<int, kFitqModeQ2>{});
-        case 5:  return dispatch_v4<kFitqModeQ2, 0, 32, false>(nt, c.W, wu, s_row, unit, c_eff, n_in, a, out, r0, r1, tab);
-        case 6:  return dispatch_v4_byte8<kFitqModeQ3, 0, false>(nt, c.W, wu, s_row, unit, c_eff, n_in, a, out, r0, r1, tab);
-        case 7:  return dispatch_v4<kFitqModeQ3, 0, 32, false>(nt, c.W, wu, s_row, unit, c_eff, n_in, a, out, r0, r1, tab);
-        case 8:  return dispatch_v4_byte8<kFitqModeQ2, 1, false>(nt, c.W, wu, s_row, unit, c_eff, n_in, a, out, r0, r1, tab);
-        case 9:  return dispatch_v4<kFitqModeQ2, 2, 24, false>(nt, c.W, wu, s_row, unit, c_eff, n_in, a, out, r0, r1, tab);
-        case 10: return dispatch_v4_byte8<kFitqModeQ3, 2, false>(nt, c.W, wu, s_row, unit, c_eff, n_in, a, out, r0, r1, tab);
-        case 11: return dispatch_v4<kFitqModeQ3, 2, 32, false>(nt, c.W, wu, s_row, unit, c_eff, n_in, a, out, r0, r1, tab);
-        case 12: return dispatch_v4_byte8<kFitqModeQ3, 3, true>(nt, c.W, wu, s_row, unit, c_eff, n_in, a, out, r0, r1, tab);
-        case 13: return dispatch_v4<kFitqModeQ3, 4, 24, true>(nt, c.W, wu, s_row, unit, c_eff, n_in, a, out, r0, r1, tab);
-        default: return dispatch_v4_byte8<kFitqModeQ4, 4, true>(nt, c.W, wu, s_row, unit, c_eff, n_in, a, out, r0, r1, tab);
+        case 4:  return dispatch_v8<kFitqModeQ2, kExtShift32, 4>(nt, c.W, wu, s_row, unit, c_eff, n_in, a, out, r0, r1, tab);
+        case 5:  return dispatch_v4<kFitqModeQ2, 0, kExtShift32, false, 4>(nt, c.W, wu, s_row, unit, c_eff, n_in, a, out, r0, r1, tab);
+        case 6:  return dispatch_v4<kFitqModeQ3, 0, kExtByte32, false>(nt, c.W, wu, s_row, unit, c_eff, n_in, a, out, r0, r1, tab);
+        case 7:  return dispatch_v4<kFitqModeQ3, 0, kExtShift32, false>(nt, c.W, wu, s_row, unit, c_eff, n_in, a, out, r0, r1, tab);
+        case 8:  return dispatch_v4<kFitqModeQ2, 1, kExtByte32, false>(nt, c.W, wu, s_row, unit, c_eff, n_in, a, out, r0, r1, tab);
+        case 9:  return dispatch_v4<kFitqModeQ2, 2, kExtShift24, false>(nt, c.W, wu, s_row, unit, c_eff, n_in, a, out, r0, r1, tab);
+        case 10: return dispatch_v4<kFitqModeQ3, 2, kExtByte32, false>(nt, c.W, wu, s_row, unit, c_eff, n_in, a, out, r0, r1, tab);
+        case 11: return dispatch_v4<kFitqModeQ3, 2, kExtShift32, false>(nt, c.W, wu, s_row, unit, c_eff, n_in, a, out, r0, r1, tab);
+        case 12: return dispatch_v4<kFitqModeQ3, 3, kExtByte32, true>(nt, c.W, wu, s_row, unit, c_eff, n_in, a, out, r0, r1, tab);
+        case 13: return dispatch_v4<kFitqModeQ3, 4, kExtShift24, true>(nt, c.W, wu, s_row, unit, c_eff, n_in, a, out, r0, r1, tab);
+        default: return dispatch_v4<kFitqModeQ4, 4, kExtByte32, true>(nt, c.W, wu, s_row, unit, c_eff, n_in, a, out, r0, r1, tab);
     }
 }
 
