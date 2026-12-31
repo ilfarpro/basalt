@@ -5,6 +5,7 @@
 #include "basalt/kernels/cpu/swiglu.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/compiler.hpp"
 
 #include <cmath>
 #include <cstdlib>
@@ -381,10 +382,13 @@ void fitq_finalize_bias(FitqAct& a, int n) noexcept {
 
 void fitq_prep_blocks(Exl3Isa isa, const float* x, const uint32_t* sign_in, int b0, int b1, FitqAct& a) {
     if (b0 >= b1) return;
-    if (isa == Exl3Isa::avx512) fitq_detail::prep_blocks_avx512(x, sign_in, b0, b1, a);
-    else if (isa == Exl3Isa::avx2) fitq_detail::prep_blocks_avx2(x, sign_in, b0, b1, a);
-    else if (isa == Exl3Isa::neon) fitq_detail::prep_blocks_neon(x, sign_in, b0, b1, a);
-    else prep_blocks_scalar(x, sign_in, b0, b1, a);
+    if constexpr (platform::kArm64) {
+        if (isa == Exl3Isa::neon) { fitq_detail::prep_blocks_neon(x, sign_in, b0, b1, a); return; }
+    } else {
+        if (isa == Exl3Isa::avx512) { fitq_detail::prep_blocks_avx512(x, sign_in, b0, b1, a); return; }
+        if (isa == Exl3Isa::avx2) { fitq_detail::prep_blocks_avx2(x, sign_in, b0, b1, a); return; }
+    }
+    prep_blocks_scalar(x, sign_in, b0, b1, a);
 }
 
 void fitq_prep(Exl3Isa isa, const float* x, const uint32_t* sign_in, int n, FitqAct& a) {
@@ -396,18 +400,24 @@ void fitq_prep(Exl3Isa isa, const float* x, const uint32_t* sign_in, int n, Fitq
 void fitq_rows(Exl3Isa isa, int type, const uint8_t* w, const float* s_row, float unit, int n_in,
                const FitqAct* const* a, int nt, float* const* out, int r0, int r1) {
     if (nt <= 0 || r0 >= r1) return;
-    if (isa == Exl3Isa::avx512) fitq_detail::rows_avx512(type, w, s_row, unit, n_in, a, nt, out, r0, r1);
-    else if (isa == Exl3Isa::avx2) fitq_detail::rows_avx2(type, w, s_row, unit, n_in, a, nt, out, r0, r1);
-    else if (isa == Exl3Isa::neon) fitq_detail::rows_neon(type, w, s_row, unit, n_in, a, nt, out, r0, r1);
-    else rows_scalar(type, w, s_row, unit, n_in, a, nt, out, r0, r1);
+    if constexpr (platform::kArm64) {
+        if (isa == Exl3Isa::neon) { fitq_detail::rows_neon(type, w, s_row, unit, n_in, a, nt, out, r0, r1); return; }
+    } else {
+        if (isa == Exl3Isa::avx512) { fitq_detail::rows_avx512(type, w, s_row, unit, n_in, a, nt, out, r0, r1); return; }
+        if (isa == Exl3Isa::avx2) { fitq_detail::rows_avx2(type, w, s_row, unit, n_in, a, nt, out, r0, r1); return; }
+    }
+    rows_scalar(type, w, s_row, unit, n_in, a, nt, out, r0, r1);
 }
 
 void fitq_finish(Exl3Isa isa, float* v, const uint32_t* sign_out, int r0, int r1) {
     if (r0 >= r1) return;
-    if (isa == Exl3Isa::avx512) fitq_detail::finish_avx512(v, sign_out, r0, r1);
-    else if (isa == Exl3Isa::avx2) fitq_detail::finish_avx2(v, sign_out, r0, r1);
-    else if (isa == Exl3Isa::neon) fitq_detail::finish_neon(v, sign_out, r0, r1);
-    else finish_scalar(v, sign_out, r0, r1);
+    if constexpr (platform::kArm64) {
+        if (isa == Exl3Isa::neon) { fitq_detail::finish_neon(v, sign_out, r0, r1); return; }
+    } else {
+        if (isa == Exl3Isa::avx512) { fitq_detail::finish_avx512(v, sign_out, r0, r1); return; }
+        if (isa == Exl3Isa::avx2) { fitq_detail::finish_avx2(v, sign_out, r0, r1); return; }
+    }
+    finish_scalar(v, sign_out, r0, r1);
 }
 
 void fitq_gu_rows_prepped_one(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const FitqAct* const* act, int nt,
