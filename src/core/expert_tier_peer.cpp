@@ -223,7 +223,7 @@ int32_t ExpertTier::oldest_peer_slot(int layer, uint64_t& best_stamp, uint16_t& 
 
 bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
     const bool exact_peer = exact_places(layer) || (peer_compact_ && has_per_expert(layer));
-    if (homes_.peer == 0 || lead_on_ || (exact_peer && !home_swaps_) || ram_in_flight(layer, e))
+    if (homes_.peer == 0 || lead_on_ || (exact_peer && !home_swaps_ && !tiered_ram(layer)) || ram_in_flight(layer, e))
         return false;
     const uint64_t need = blob_bytes_at(layer, e);
     if (tiered_ram(layer) ? max_home_place_cap(layer) == 0 : free_place(layer, need) < 0)

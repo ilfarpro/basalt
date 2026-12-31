@@ -680,13 +680,20 @@ private:
     int claims_ = 0;                        ///< copies claimed since the last begin_token (at most claim_cap_)
     int claim_cap_ = 0;                     ///< what this window may claim
     std::atomic<int> window_tokens_{1};     ///< the rows of the window being fetched (begin_token), at least one
-    /// [bus_regime] the bus's share of the misses (core::policy::kBusShare*): where the PCIe bus(es) and the CPU experts
-    /// split a window, learned without a sync from finish_cpu's non-blocking query of fetch_ev_ (and peer fetch_ev_)
-    std::atomic<float> bus_share_[core::policy::kBusRegimes] = {{core::policy::kBusShareInit}, {core::policy::kBusShareInit}};
-    /// [bus_regime] paired CPU+bus observations the share has learned from (the fast ramp's first kBusShareFastObs).
-    std::atomic<uint32_t> bus_obs_[core::policy::kBusRegimes]{};
-    /// Multi-miss layers that sent every miss over the bus, counted to re-probe the split every 32nd one.
-    std::atomic<uint32_t> bus_probe_tick_{0};
+    /// [band][bus_regime] the bus's share of the misses (core::policy::kBusShare*): tracked per peer-owned layer band
+    /// so heterogeneous peer PCIe links and blob sizes settle independently without a sync.
+    static constexpr int kMaxBusBands = 16;
+    int bus_band(int layer) const {
+        if (peers_.empty() || split_.on() || layer < 0 || (size_t) layer >= layer_card_.size()) return 0;
+        const int c = layer_card_[(size_t) layer];
+        return (c >= 0 && c < kMaxBusBands) ? c : 0;
+    }
+    std::atomic<float> bus_share_[kMaxBusBands][core::policy::kBusRegimes];
+    /// [band][bus_regime] paired CPU+bus observations the share has learned from (the fast ramp's first kBusShareFastObs).
+    std::atomic<uint32_t> bus_obs_[kMaxBusBands][core::policy::kBusRegimes]{};
+    /// [band] multi-miss layers counted to re-probe the split every 32nd all-bus / all-CPU layer.
+    std::atomic<uint32_t> bus_probe_tick_[kMaxBusBands]{};
+    int fetch_band_ = 0;                    ///< band observed by the last active fetch (read in finish_cpu)
     std::atomic<bool> fetch_active_{false}; ///< the last fetch started bus copies; finish_cpu observes their events once
     bool fetch_main_ = false;               ///< the last active fetch recorded fetch_ev_ on the main card
     core::PeerExperts* fetch_peer_ = nullptr; ///< the last active fetch started copies on this peer card (or null)

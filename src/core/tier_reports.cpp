@@ -72,12 +72,31 @@ std::string tier_info_words(Tiers tiers, const std::string& kv) {
 void ExpertTier::report(const char* tag) const {
     const int64_t n = hits_ + cpu_ + fetched_ + peer_hits_;
     if (n == 0) return;
+    const int n_bands = (!peers_.empty() && !split_.on()) ? std::min<int>((int) peers_.size(), kMaxBusBands) : 1;
+    double bus0 = 0.0, bus1 = 0.0;
+    for (int b = 0; b < n_bands; ++b) {
+        bus0 += (double) bus_share_[b][0].load(std::memory_order_relaxed);
+        bus1 += (double) bus_share_[b][1].load(std::memory_order_relaxed);
+    }
+    bus0 /= (double) n_bands;
+    bus1 /= (double) n_bands;
     basalt::log::info(s_.area.c_str(), "TIER %s: %lld lookups: %.1f%% VRAM, %.1f%% second card, %.1f%% bus copy, %.1f%% CPU (file %.1f%%); promoted %lld, dropped %lld, bus %.0f%%/%.0f%%, home claims %lld, peer moves %lld, peer up %lld", tag,
                  (long long) n, 100.0 * (double) hits_ / (double) n, 100.0 * (double) peer_hits_ / (double) n, 100.0 * (double) fetched_ / (double) n,
                  100.0 * (double) cpu_ / (double) n, 100.0 * (double) file_hits_ / (double) n, (long long) promoted_, (long long) dropped_,
-                 100.0 * (double) bus_share_[0].load(std::memory_order_relaxed),
-                 100.0 * (double) bus_share_[1].load(std::memory_order_relaxed), (long long) promoted_home_, (long long) promoted_peer_,
+                 100.0 * bus0, 100.0 * bus1, (long long) promoted_home_, (long long) promoted_peer_,
                  (long long) upgraded_peer_);
+    if (n_bands > 1) {
+        std::string line = "bus share by peer GPU:";
+        for (int b = 0; b < n_bands; ++b) {
+            if (!peers_[(size_t) b]) continue;
+            char buf[64];
+            std::snprintf(buf, sizeof buf, " %d=%.0f%%/%.0f%%", peers_[(size_t) b]->device(),
+                          100.0 * (double) bus_share_[b][0].load(std::memory_order_relaxed),
+                          100.0 * (double) bus_share_[b][1].load(std::memory_order_relaxed));
+            line += buf;
+        }
+        basalt::log::info(s_.area.c_str(), "TIER %s: %s", tag, line.c_str());
+    }
     if (const kernels::cpu::ExpertPool* pl = pool(); pl && pl->multi_bytes > 0) {
         const double ms = pl->ms_multi_gu + pl->ms_multi_down;
         basalt::log::info(s_.area.c_str(), "TIER %s: the CPU pool's batches: %.0f MB in %.1f ms, %.1f GB/s", tag,

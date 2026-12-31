@@ -987,6 +987,63 @@ int main() {
         }
     }
 
+    // 9. Dual-GPU compact v8 peer spill with fetch_spill_hits: ready RAM hits fetch over PCIe scratch
+    //    (main or peer) while file misses stay on the CPU read path, and exact-size peer swaps work with tiered RAM.
+    if (n_dev >= 2) {
+        size_t f1 = 0, t1 = 0; cudaSetDevice(1); const bool mem1_ok = cudaMemGetInfo(&f1, &t1) == cudaSuccess; cudaSetDevice(0);
+        const int64_t f1_mib = (int64_t) (f1 >> 20);
+        if (mem1_ok && f1_mib > 64) {
+            core::ExpertTierSpec s11;
+            s11.area = "basalt test"; s11.name = "test-v8-peer-spill-fetch";
+            s11.n_layers = kLayers; s11.n_expert = kExperts; s11.top_k = 4; s11.n_embd = kDim; s11.n_ff = kDim;
+            s11.layers = layers; s11.path = path; s11.fd = fd; s11.range = core::FileRange(path, 0, data.size());
+            s11.diag_tier_vram = 8; s11.diag_tier_ram = 12; s11.keep_homes = true; s11.fetch_scratch = 4;
+            s11.fetch_spill_hits = true;
+            s11.admit_margin = 1; s11.victim_half_life = 64; s11.peer_reserve_mib = (int) (f1_mib - 20);
+            s11.gpus.mode = program::GpuMode::Peer; s11.gpus.cards.resize(2);
+            s11.gpus.cards[0].device = 0; s11.gpus.cards[1].device = 1;
+            auto tier11 = std::make_unique<core::ExpertTier>(s11);
+            core::LoadPlan plan11; core::ExpertTier::Reserve res11; std::string err;
+            bool ok11 = tier11->open(res11, h_rows, plan11, err);
+            if (ok11) { core::Loader loader11; ok11 = loader11.run(plan11, err) && tier11->attach(err); }
+            if (!ok11) std::fprintf(stderr, "%s: %s\n", s11.name.c_str(), err.c_str());
+            CHECK(ok11);
+            if (ok11 && tier11->peer_homes() > 0 && tier11->spill().experts > 0) {
+                CHECK(tier11->peer_compact());
+                int e_main = -1, e_ram = -1, e_file = -1;
+                for (int e = 0; e < kExperts; ++e) {
+                    const auto src = tier11->locate(0, e);
+                    if (e_main < 0 && src.dev) e_main = e;
+                    else if (e_ram < 0 && !src.dev && !src.peer && src.pinned) e_ram = e;
+                    else if (e_file < 0 && !src.dev && !src.peer && !src.pinned) e_file = e;
+                }
+                CHECK(e_main >= 0 && e_ram >= 0 && e_file >= 0);
+                if (e_main >= 0 && e_ram >= 0 && e_file >= 0) {
+                    tier11->begin_token(2);
+                    const int32_t ids[3] = {e_main, e_ram, e_file};
+                    const int start[4] = {0, 1, 2, 3};
+                    core::ExpertTier::Lookup lk;
+                    CHECK(tier11->lookup(0, ids, 3, lk, err));
+                    CHECK(lk.dev[0] && !lk.reading[1] && lk.reading[2]);
+                    const int n_f = tier11->fetch_rows(0, lk, start);
+                    CHECK(lk.fetched[1] && (lk.dev[1] != nullptr || lk.peer[1] != nullptr));
+                    CHECK(!lk.fetched[2] && lk.host[2] != nullptr && !lk.dev[2] && !lk.peer[2]);
+                    CHECK(tier11->locate(0, e_main).dev != nullptr);
+                    if (n_f > 0) {
+                        CHECK(tier11->await_fetch(nullptr, err));
+                        tier11->release_fetch(nullptr);
+                    }
+                    CHECK(tier11->await_reads(err));
+                    tier11->settle();
+                    CHECK(!tier11->tier_failed());
+                    std::printf("expert_tier_v8_homes_test: %s ok (peer_homes=%d, spill=%lld, ram_fetched=%s)\n",
+                                s11.name.c_str(), tier11->peer_homes(), (long long) tier11->spill().experts,
+                                lk.peer[1] ? "peer" : "main");
+                }
+            }
+        }
+    }
+
     cudaFreeHost(h_rows);
     platform::close_fd(fd);
     std::printf("expert_tier_v8_homes_test: %s\n", g_fail ? "FAILED" : "ok");

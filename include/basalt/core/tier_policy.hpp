@@ -413,8 +413,9 @@ constexpr int kPeerFetchSlots = 8;
 /// on asymmetric links (e.g., PCIe 5.0 x16 + PCIe 4.0 x4), keeps proportionally more misses on the faster link so the
 /// slower link never becomes the straggler for the adaptive bus controller.
 inline int adaptive_peer_bus_count(int bus, double link0 = 1.0, double link1 = 1.0) {
-    if (bus < 2) return 0;
+    if (bus <= 0) return 0;
     if (link0 <= 0.0 || link1 <= 0.0) return bus / 2;
+    if (bus == 1) return link1 > link0 ? 1 : 0;
     const double share = link1 / (link0 + link1);
     const int n = (int) std::floor((double) bus * share + 1e-9);
     return std::clamp(n, 0, bus - 1);
@@ -429,7 +430,7 @@ inline int peer_bus_count(int pinned, int file) { return adaptive_peer_bus_count
 /// decode-window regime (bus_regime): it starts at the even split, where adaptive_bus_count is bus_count, and walks
 /// by kBusShareStep toward whatever the machine's bus and CPU finish first.
 constexpr float kBusShareInit = 0.50f;
-constexpr float kBusShareMin = 0.15f;
+constexpr float kBusShareMin = 0.0f;
 constexpr float kBusShareMax = 0.95f;
 constexpr float kBusShareStep = 0.005f;
 constexpr float kBusShareFastStep = 0.025f;
@@ -442,17 +443,17 @@ constexpr int kBusRegimes = 2;
 inline int bus_regime(int n_tokens) { return n_tokens <= kBusSmallMaxTokens ? 0 : 1; }
 
 /// Like bus_count, at `share` instead of the even split: of `pinned + file` misses, `share` of them (rounded down)
-/// would go to the bus, keeping at least 1 probe fetch whenever `pinned > 0` and `m >= 2` so small-K single-token
-/// windows (e.g. K=6 at kBusShareMin=0.15) still observe fetch_ev_ and can recover from the floor; the CPU keeps every
-/// file-backed miss and the bus never takes more than `pinned`. At share == kBusShareInit this is exactly bus_count.
+/// would go to the bus; when `floor(m * share)` is 0 the CPU takes all misses on small miss counts (while
+/// ExpertTier::fetch_impl runs sparse 1-in-32 floor probes so the controller can still recover from the floor).
+/// The CPU keeps every file-backed miss and the bus never takes more than `pinned`. At share == kBusShareInit this is
+/// exactly bus_count.
 inline int adaptive_bus_count(int pinned, int file, float share) {
     const float s = std::clamp(share, kBusShareMin, kBusShareMax);
     const int m = pinned + file;
     // A measured share above the even split means PCIe has proven faster than the CPU, so round to the nearest miss
     // instead of flooring: a single pinned miss (m == 1) then goes over the bus instead of blocking the CPU. At or
     // below the even split the floor keeps adaptive_bus_count(pinned, file, kBusShareInit) == bus_count(pinned, file).
-    int want_bus = s > 0.55f ? (int) ((float) m * s + 0.5f) : (int) ((float) m * s);
-    if (want_bus == 0 && pinned > 0 && m >= 2) want_bus = 1;
+    const int want_bus = s > 0.55f ? (int) ((float) m * s + 0.5f) : (int) ((float) m * s);
     const int cpu = std::max(file, m - want_bus);
     const int n = m - cpu;
     return n < 0 ? 0 : n > pinned ? pinned : n;
@@ -473,12 +474,15 @@ inline BusSplit cold_bus_split(int copyable, int cpu_only, float share, bool pro
     return {copies, observe};
 }
 
-/// One fetch observation (the CPU share joined, the bus not awaited): the share shrinks when the bus was still busy,
-/// grows when it was idle, and always stays in [kBusShareMin, kBusShareMax]. The first kBusShareFastObs observations of
-/// a regime ramp by kBusShareFastStep so a short cold probe reaches the measured split quickly.
+/// One fetch observation (the CPU share joined, the bus not awaited): uses a Newsvendor-weighted step so the
+/// equilibrium P(bus_busy) = clamp(share, 0.15, 0.85) minimizes E[max(T_bus, T_cpu)] while staying in
+/// [kBusShareMin, kBusShareMax]. At kBusShareInit (0.50), the step is symmetric (±base). The first kBusShareFastObs
+/// observations of a regime ramp by kBusShareFastStep so a short cold probe reaches the measured split quickly.
 inline float update_bus_share(float share, bool bus_busy, uint32_t obs = kBusShareFastObs) {
-    const float step = obs < kBusShareFastObs ? kBusShareFastStep : kBusShareStep;
-    const float next = share + (bus_busy ? -step : step);
+    const float base = obs < kBusShareFastObs ? kBusShareFastStep : kBusShareStep;
+    const float w = std::clamp(share, 0.15f, 0.85f);
+    const float delta = bus_busy ? -(2.0f * (1.0f - w) * base) : (2.0f * w * base);
+    const float next = share + delta;
     return next < kBusShareMin ? kBusShareMin : next > kBusShareMax ? kBusShareMax : next;
 }
 

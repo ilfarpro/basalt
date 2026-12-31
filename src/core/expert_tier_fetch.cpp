@@ -350,9 +350,11 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     if (direct_vram_ssd_) return fetch_direct_ssd(layer, lk, use, start);
     const bool spilling = reads_.is_open();
     const bool use_scratch = fetch_scratch_ != nullptr && fetch_scratch_banks_ > 0 && fetch_scratch_bank_bytes_ > 0;
+    core::PeerExperts* pc = peer_for(layer);   // this layer's second card: it computes the experts it fetches
+    const bool peer_scratch = pc != nullptr && pc->scratch_free() > 0;
     // with the RAM tier caching the file the bus stays with the reads and the promotions unless fetch_spill_hits
     // can stage ready RAM hits into non-evicting fetch scratch without evicting warm VRAM slots
-    if (spilling && (!s_.fetch_spill_hits || !use_scratch)) return 0;
+    if (spilling && (!s_.fetch_spill_hits || (!use_scratch && !peer_scratch))) return 0;
     int np = 0, nf = 0;
     // Without scratch a fetch needs a permanent slot. The read-ahead path chooses those fetches by use,
     // including first misses. With scratch even a miss that cannot take a slot can cross the bus.
@@ -377,26 +379,27 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     // Single-miss PCIe fetches in short windows (m == 1, T <= 3) stream through non-evicting fetch_scratch
     // on cold first misses so they offload the CPU without evicting warm VRAM slots; repeat misses still admit.
     const bool single_miss_scratch = use_scratch && np == 1 && nf == 0 && win_tok < 4;
-    const float share = bus_share_[regime].load(std::memory_order_relaxed);
+    const int band = bus_band(layer);
+    const float share = bus_share_[band][regime].load(std::memory_order_relaxed);
     bool observe = true;
     int left;
     if (warm) {
-        const bool probe = np > 0 && np + nf >= 2 && (bus_probe_tick_.fetch_add(1, std::memory_order_relaxed) & 7u) == 0;
+        const bool probe = np > 0 && np + nf >= 2 && (bus_probe_tick_[band].fetch_add(1, std::memory_order_relaxed) & 7u) == 0;
         const auto split = core::policy::cold_bus_split(np, nf, share, probe);
         left = split.copies;
         observe = split.observe;
     } else {
         left = core::policy::adaptive_bus_count(np, nf, share);
         // An all-bus layer gives finish_cpu no observation. Occasionally leave one miss on the CPU.
-        if (nf == 0 && np >= 2 && left >= np && (bus_probe_tick_.fetch_add(1, std::memory_order_relaxed) & 31u) == 0) left = np - 1;
+        if (nf == 0 && np >= 2 && left >= np && (bus_probe_tick_[band].fetch_add(1, std::memory_order_relaxed) & 31u) == 0) left = np - 1;
+        // Symmetrically, an all-CPU layer gives finish_cpu no bus observation. Occasionally probe one pinned miss on the
+        // bus (only when finish_cpu will observe it) so the share can still recover from the floor without stalling small-miss layers.
+        else if ((!spilling || nf == 0) && np >= 1 && np + nf >= 2 && left == 0 &&
+                 (bus_probe_tick_[band].fetch_add(1, std::memory_order_relaxed) & 31u) == 0)
+            left = 1;
     }
-    // A second card fetches a link-weighted share of the bus's misses over its own link into a scratch slot and computes
-    // them there (half on symmetric links; proportionally less/more on asymmetric PCIe topologies). Their main card slots
-    // are claimed all the same (when they earn one), filled behind the window's work as a promotion is.
-    core::PeerExperts* pc = peer_for(layer);   // this layer's second card: it computes the experts it fetches
     const double link0 = (size_t) layer < rates_.size() ? rates_[(size_t) layer].link0 : 1.0;
     const double link1 = (size_t) layer < rates_.size() ? rates_[(size_t) layer].link1 : 1.0;
-    int far = pc ? std::min(core::policy::adaptive_peer_bus_count(left, link0, link1), pc->scratch_free()) : 0;
     const auto earns_slot = [&](int i) -> bool {
         if (s_.admit_uses > 0 && !lk.again[i]) return false;
         if (s_.admit_margin > 0 && vram_by_use()) {
@@ -451,6 +454,50 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
             return lk.again[a] && !lk.again[b];
         });
     }
+    // Assign the selected bus misses between main and peer links using LPT (largest blob first) weighted by
+    // measured link rates so heterogeneous blobs and asymmetric PCIe links finish together instead of straggling.
+    const int take = std::min(left, n_ord);
+    bool to_peer[kMaxK] = {};
+    if (pc && take > 0 && pc->scratch_free() > 0) {
+        const int p_cap = pc->scratch_free();
+        int p_used = 0;
+        if (spilling && !use_scratch) {
+            for (int idx = 0; idx < take && p_used < p_cap; ++idx) {
+                const uint64_t eb = blob_bytes_at(layer, lk.experts[order[idx]]);
+                if (pc->scratch_fits(eb)) {
+                    to_peer[idx] = true;
+                    ++p_used;
+                }
+            }
+        } else {
+            int lpt[kMaxK];
+            uint64_t lpt_bytes[kMaxK];
+            for (int idx = 0; idx < take; ++idx) {
+                lpt[idx] = idx;
+                lpt_bytes[idx] = blob_bytes_at(layer, lk.experts[order[idx]]);
+            }
+            if (take > 1)
+                std::stable_sort(lpt, lpt + take, [&](int a, int b) { return lpt_bytes[a] > lpt_bytes[b]; });
+            const double r0 = link0 > 0.0 ? link0 : 1.0;
+            const double r1 = link1 > 0.0 ? link1 : 1.0;
+            double t0 = 0.0, t1 = 0.0;
+            uint64_t m_bytes = 0;
+            for (int q = 0; q < take; ++q) {
+                const int idx = lpt[q];
+                const uint64_t eb = lpt_bytes[idx];
+                const uint64_t aligned = (eb + 255ull) & ~uint64_t(255u);
+                const bool can_main = !use_scratch || (m_bytes + aligned <= fetch_scratch_bank_bytes_);
+                if (p_used < p_cap && pc->scratch_fits(eb) && (!can_main || (t1 + (double) eb / r1 < t0 + (double) eb / r0))) {
+                    to_peer[idx] = true;
+                    t1 += (double) eb / r1;
+                    ++p_used;
+                } else {
+                    t0 += (double) eb / r0;
+                    m_bytes += aligned;
+                }
+            }
+        }
+    }
     int started = 0;
     int far_started = 0;
     const int bank = fetch_scratch_bank_;
@@ -467,13 +514,15 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
         const int i = order[idx];
         --left;
         const uint64_t e_bytes = blob_bytes_at(layer, lk.experts[i]);
-        const bool admit = !use_scratch
-                               ? true
-                               : ((spilling || defer_home_promo)
-                                      ? false
-                                      : (single_miss_scratch ? (lk.again[i] && earns_slot(i))
-                                                             : (!protect_lru || earns_slot(i))));
-        if (far > 0 && pc->scratch_fits(e_bytes)) {
+        const bool admit = spilling
+                               ? false
+                               : (!use_scratch
+                                      ? true
+                                      : (defer_home_promo
+                                             ? false
+                                             : (single_miss_scratch ? (lk.again[i] && earns_slot(i))
+                                                                    : (!protect_lru || earns_slot(i)))));
+        if (to_peer[idx] && pc && pc->scratch_fits(e_bytes)) {
             // A read-ahead miss can use peer scratch on its first visit. Only pay for a second transfer
             // to the main card after the expert has earned a slot.
             if (admit && (!warm || earns_slot(i))) {
@@ -483,7 +532,6 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
             lk.peer[i] = pc->fetch(lk.experts[i], lk.host[i], e_bytes);
             if (!lk.peer[i]) continue;
             if (spilling || defer_home_promo) promote_pinned(layer, lk, i);
-            --far;
             ++far_started;
         } else {
             int32_t slot = -1;
@@ -548,6 +596,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
         cudaStreamWaitEvent(copy_stream_, fetch_ev_, 0);   // keep background promotions behind this layer's critical-path fetch
     }
     if (observe && (!spilling || nf == 0) && (started > 0 || far_started > 0)) {
+        fetch_band_ = band;
         fetch_main_ = started > 0;
         fetch_peer_ = far_started > 0 ? pc : nullptr;
         fetch_active_.store(true, std::memory_order_release);   // finish_cpu weighs the fetch event(s) against the CPU share

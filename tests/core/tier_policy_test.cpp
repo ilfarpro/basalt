@@ -189,6 +189,9 @@ int main() {
     CHECK(adaptive_peer_bus_count(6, 31.5, 15.75) == 2);
     CHECK(adaptive_peer_bus_count(5, 15.75, 63.0) == 4);
     CHECK(adaptive_peer_bus_count(2, 15.75, 63.0) == 1);
+    CHECK(adaptive_peer_bus_count(1, 15.75, 31.5) == 1);
+    CHECK(adaptive_peer_bus_count(1, 31.5, 15.75) == 0);
+    CHECK(adaptive_peer_bus_count(1, 15.75, 15.75) == 0);
     for (int p = 0; p <= 16; ++p)
         for (int f = 0; f <= 16 - p; ++f) {
             const int n = peer_bus_count(p, f);
@@ -200,7 +203,8 @@ int main() {
     for (int p = 0; p <= 24; ++p)
         for (int f = 0; f <= 12; ++f) {
             CHECK(adaptive_bus_count(p, f, kBusShareInit) == bus_count(p, f));
-            CHECK(adaptive_bus_count(p, f, 0.0f) == adaptive_bus_count(p, f, kBusShareMin));   // shares below clamp to the floor
+            CHECK(adaptive_bus_count(p, f, -0.1f) == adaptive_bus_count(p, f, kBusShareMin));   // shares below clamp to the floor
+            CHECK(adaptive_bus_count(p, f, 0.0f) == adaptive_bus_count(p, f, kBusShareMin));
             CHECK(adaptive_bus_count(p, f, 1.0f) == adaptive_bus_count(p, f, kBusShareMax));   // ... and above to the ceiling
             int prev = -1;
             for (int i = 0; i <= 100; ++i) {   // monotone and within bounds across every share
@@ -212,12 +216,14 @@ int main() {
             }
         }
     CHECK(adaptive_bus_count(0, 5, kBusShareMax) == 0);   // no pinned miss: no bus fetch
-    CHECK(adaptive_bus_count(1, 0, kBusShareMin) == 0);   // single miss stays on the CPU (matches bus_count)
-    CHECK(adaptive_bus_count(6, 0, kBusShareMin) == 1);   // small-K T=1 window (e.g. deepseek41 K=6) still probes the bus at the floor
-    CHECK(adaptive_bus_count(2, 0, kBusShareMin) == 1);
-    CHECK(adaptive_bus_count(10, 0, kBusShareMin) >= 1);  // the floor share still keeps a pinned miss on the bus
+    CHECK(adaptive_bus_count(1, 0, kBusShareMin) == 0);   // floor share leaves all misses on the CPU (fetch_impl probes sparsely)
+    CHECK(adaptive_bus_count(2, 0, kBusShareMin) == 0);
+    CHECK(adaptive_bus_count(6, 0, kBusShareMin) == 0);
+    CHECK(adaptive_bus_count(2, 0, 0.20f) == 0);
+    CHECK(adaptive_bus_count(6, 0, 0.20f) == 1);
+    CHECK(adaptive_bus_count(10, 0, 0.20f) == 2);
 
-    // one fetch observation nudges one step toward the idle side and the share never leaves the band
+    // one fetch observation nudges via Newsvendor-weighted step (symmetric at 0.50, asymmetric away from 0.50) and stays in band
     CHECK(update_bus_share(kBusShareInit, true) == kBusShareInit - kBusShareStep);
     CHECK(update_bus_share(kBusShareInit, false) == kBusShareInit + kBusShareStep);
     CHECK(update_bus_share(kBusShareMin, true) == kBusShareMin);
@@ -229,11 +235,16 @@ int main() {
         float up = kBusShareInit;
         for (int i = 0; i < 1000; ++i) up = update_bus_share(up, false);
         CHECK(up == kBusShareMax);
-        for (int i = 1; i < 120; ++i) {   // every share with a whole step free on both sides moves exactly one, down when busy, up when idle
+        for (int i = 1; i < 120; ++i) {   // strict monotonicity and Newsvendor asymmetry around 0.50
             const float s = kBusShareMin + kBusShareStep * (float) i;
-            if (s - kBusShareStep < kBusShareMin || s + kBusShareStep > kBusShareMax) continue;
-            CHECK(update_bus_share(s, true) == s - kBusShareStep);
-            CHECK(update_bus_share(s, false) == s + kBusShareStep);
+            const float sd = update_bus_share(s, true);
+            const float su = update_bus_share(s, false);
+            if (sd <= kBusShareMin || su >= kBusShareMax) continue;
+            CHECK(sd < s && su > s);
+            const float d_down = s - sd;
+            const float d_up = su - s;
+            if (s < 0.49f) CHECK(d_down > d_up);
+            else if (s > 0.51f) CHECK(d_up > d_down);
         }
     }
 
