@@ -56,6 +56,11 @@ int DsparkDrafter::feature_floats() const { return kN * (int) p_->target_layers.
 void DsparkDrafter::attach_vhead_proxy(bool allow_owned) {
     Impl& d = *p_;
     core::OnDevice g(d.device);
+    if (d.w2 && d.w2_q4 && !d.w2_q4_ready) {
+        dspark_markov_build_w2_q4(d.w2, d.main.geo().n_vocab, d.w2_q4, nullptr);
+        if (cudaDeviceSynchronize() == cudaSuccess) d.w2_q4_ready = true;
+        else cudaGetLastError();
+    }
     if (d.head_on_main && d.main.vhead_plain8()) {
         // Invariant: d.head.p IS main's in-place packed output.weight regardless of workspace allocation.
         d.head_plain8_packed = true;

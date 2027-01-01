@@ -100,6 +100,8 @@ struct DsparkDrafter::Impl {
     uint16_t* h_w1 = nullptr;         // pinned mapped host BF16 markov_w1 (freed in ~Impl)
     const uint16_t* w1 = nullptr;     // device pointer for markov_w1 (mapped host or VRAM fallback)
     uint16_t* w2 = nullptr;
+    void* w2_q4 = nullptr;
+    bool w2_q4_ready = false;
     float* freq = nullptr;
     RopeTable rope;
     std::vector<float> mask_emb;

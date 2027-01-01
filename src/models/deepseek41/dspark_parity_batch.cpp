@@ -228,8 +228,9 @@ void dspark_parity_batch(std::mt19937& rng, std::normal_distribution<float>& nd,
         } mw1((size_t) kV * 256, dw2.p);
         {
             Dev<float> dchp_b((size_t) kS * kT * 256), dfconf((size_t) kS * kT), dfcol((size_t) kS * kV);
-            Dev<uint8_t> dfws(dspark_markov_workspace_bytes());
+            Dev<uint8_t> dfws(dspark_markov_workspace_bytes()), dw2_q4(dspark_markov_w2_q4_bytes(kV));
             check(cudaMemset(dfws.p, 0, dfws.n), "fws zero");
+            dspark_markov_build_w2_q4(dw2.p, kV, dw2_q4.p, qs);
             bool fok = true;
             uint64_t fnv_dev = 0, fnv_mapped = 0;
             for (int mapped = 0; mapped < 2; ++mapped) {
@@ -303,10 +304,10 @@ void dspark_parity_batch(std::mt19937& rng, std::normal_distribution<float>& nd,
                     dspark_markov_stage_w1(w1_ptr, bt.p, kT + 1, 0, ns, dfws.p, qs);
                     for (int i = 0; i < kSteps; ++i) {
                         if (ns == 1) {
-                            dspark_markov_step_greedy(i + 1 < kSteps ? w1_ptr : nullptr, dw2.p,
+                            dspark_markov_step_greedy(i + 1 < kSteps ? w1_ptr : nullptr, dw2.p, dw2_q4.p,
                                                       dblog.p + (size_t) i * kV, dcw.p + kIn,
                                                       dchp_b.p + (size_t) i * 256, kV, bt.p + i + 1, dfconf.p + i,
-                                                      dfws.p, qs);
+                                                      dfcol.p, dfws.p, qs);
                         } else {
                             dspark_markov_step_greedy_batch(i + 1 < kSteps ? w1_ptr : nullptr, dw2.p, dblog.p,
                                                             dcw.p + kIn, dchp_b.p, bt.p, kT + 1, i, kV, ns, kSteps, kT,

@@ -409,9 +409,11 @@ int main() {
             }
         } mw1(w1);
 
-        Dev<float> dchp(256), dcol_f(kV), dcf_f(1), dcf_g(1);
+        Dev<float> dchp(256), dcol_f(kV), dup(kV), dcf_f(1), dcf_g(1);
         Dev<int32_t> dtok_ref(1), dtok_f(1);
         Dev<uint8_t> dam_ws(argmax_workspace_bytes()), dm_ws(dspark_markov_workspace_bytes());
+        Dev<uint8_t> dw2_q4(dspark_markov_w2_q4_bytes(kV));
+        dspark_markov_build_w2_q4(dw2.p, kV, dw2_q4.p, qs);
         check(cudaMemset(dam_ws.p, 0, dam_ws.n), "am_ws zero");
         check(cudaMemset(dm_ws.p, 0, dm_ws.n), "m_ws zero");
         argmax_index(dcol.p, kV, dtok_ref.p, dam_ws.p, qs);
@@ -437,7 +439,8 @@ int main() {
             const uint16_t* w1_ptr = mapped ? mw1.dev : dw1.p;
             dspark_markov_stage_w1(w1_ptr, dtok.p, 1, 0, 1, dm_ws.p, qs);
             dspark_markov_bias_conf(dw2.p, dlog.p, dcw.p + 5120, dchp.p, kV, dcol_f.p, dcf_f.p, dm_ws.p, qs);
-            dspark_markov_step_greedy(nullptr, dw2.p, dlog.p, dcw.p + 5120, dchp.p, kV, dtok_f.p, dcf_g.p, dm_ws.p, qs);
+            dspark_markov_step_greedy(nullptr, dw2.p, dw2_q4.p, dlog.p, dcw.p + 5120, dchp.p, kV, dtok_f.p, dcf_g.p,
+                                      dup.p, dm_ws.p, qs);
             check(cudaStreamSynchronize(qs), "fused markov solo");
             const auto col_got = dcol_f.down();
             const auto cf_fg = dcf_g.down();
@@ -462,13 +465,16 @@ int main() {
                 Dev<int32_t> dtok_ref2(1);
                 argmax_index(dcl_r2.p, tv, dtok_ref2.p, dam_ws.p, qs);
 
+                Dev<uint8_t> dtw2_q4(dspark_markov_w2_q4_bytes(tv));
+                Dev<float> dtup(tv);
+                dspark_markov_build_w2_q4(dw2.p, tv, dtw2_q4.p, qs);
                 dspark_markov_stage_w1(w1_ptr, dtok_chain.p, 3, 0, 1, dm_ws.p, qs);
                 dspark_markov_bias_conf(dw2.p, dtl.p, dcw.p + 5120, dchp.p, tv, dcl_f.p, dcf_f.p, dm_ws.p, qs);
-                dspark_markov_step_greedy(w1_ptr, dw2.p, dtl.p, dcw.p + 5120, dchp.p, tv, dtok_chain.p + 1, dcf_g.p,
-                                          dm_ws.p, qs);
+                dspark_markov_step_greedy(w1_ptr, dw2.p, dtw2_q4.p, dtl.p, dcw.p + 5120, dchp.p, tv, dtok_chain.p + 1,
+                                          dcf_g.p, dtup.p, dm_ws.p, qs);
                 dspark_markov_bias_conf(dw2.p, dtl.p, dcw.p + 5120, dchp.p, tv, dcl_f2.p, nullptr, dm_ws.p, qs);
-                dspark_markov_step_greedy(nullptr, dw2.p, dtl.p, dcw.p + 5120, dchp.p, tv, dtok_chain.p + 2, nullptr,
-                                          dm_ws.p, qs);
+                dspark_markov_step_greedy(nullptr, dw2.p, dtw2_q4.p, dtl.p, dcw.p + 5120, dchp.p, tv, dtok_chain.p + 2,
+                                          nullptr, dtup.p, dm_ws.p, qs);
                 check(cudaStreamSynchronize(qs), "fused markov odd v");
                 const auto ch = dtok_chain.down();
                 fok = fok && dcl_r.down() == dcl_f.down() && dcl_r2.down() == dcl_f2.down() &&

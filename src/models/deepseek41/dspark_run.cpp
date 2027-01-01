@@ -214,8 +214,8 @@ void DsparkDrafter::Impl::run_head(int n, bool draw_stochastic) {
             dspark_sample_row(col, (int) V, d_draw_meta, i, dtok + i + 1, d_q_ids + (size_t) i * kDsparkQMax,
                               d_q_p + (size_t) i * kDsparkQMax, sample_ws, st);
         } else {
-            dspark_markov_step_greedy(i + 1 < n ? w1 : nullptr, w2, logits + (size_t) i * V, conf_w + kN, chp,
-                                      (int) V, dtok + i + 1, dconf + i, markov_ws, st);
+            dspark_markov_step_greedy(i + 1 < n ? w1 : nullptr, w2, w2_q4, logits + (size_t) i * V, conf_w + kN, chp,
+                                      (int) V, dtok + i + 1, dconf + i, col, markov_ws, st);
         }
     }
     cudaMemcpyAsync(h_out, dtok + 1, (size_t) n * 4, cudaMemcpyDeviceToHost, st);
