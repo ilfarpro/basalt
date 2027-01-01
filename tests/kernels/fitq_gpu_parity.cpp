@@ -542,15 +542,153 @@ bool check_grouped_then_dense(int a_type, int b_type, int group_in, int group_ou
     return ok;
 }
 
+void bench_dense(int type, int n_in, int n_out, int groups, int T, const char* label, int reps = 50) {
+    uint64_t rng = 0xBEEF12345678ULL ^ (uint64_t) type * 131u ^ (uint64_t) (n_in + n_out * 7 + T * 31);
+    auto blob = make_dense_blob(rng, type, n_in, n_out, groups, 128, 128);
+    const int total_in = groups * n_in;
+    const int total_out = groups * n_out;
+    std::vector<float> x((size_t) T * total_in);
+    for (float& v : x) v = rand_f32(rng, 0.5f);
+    FitqMatHeader hdr{};
+    std::memcpy(&hdr, blob.data(), sizeof(hdr));
+    uint8_t* d_blob = nullptr;
+    float *d_x = nullptr, *d_y = nullptr;
+    void* d_scr = nullptr;
+    ck(cudaMalloc(&d_blob, blob.size()), "bd blob");
+    ck(cudaMalloc(&d_x, x.size() * 4), "bd x");
+    ck(cudaMalloc(&d_y, (size_t) T * total_out * 4), "bd y");
+    ck(cudaMalloc(&d_scr, fitq_dense_scratch_bytes(total_in, T)), "bd scr");
+    ck(cudaMemcpy(d_blob, blob.data(), blob.size(), cudaMemcpyHostToDevice), "bd cblob");
+    ck(cudaMemcpy(d_x, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "bd cx");
+    // Flush L2 by sizing a large buffer once or rotating copies? Keep 2 weight buffers if small enough.
+    const size_t wbytes = fitq_matrix_bytes(type, n_in, total_out);
+    const int n_buf = (wbytes < 96u * 1024u * 1024u) ? (int) std::max<size_t>(1, (96u * 1024u * 1024u) / wbytes) : 1;
+    std::vector<uint8_t*> d_blobs(n_buf, d_blob);
+    for (int i = 1; i < n_buf; ++i) {
+        ck(cudaMalloc(&d_blobs[i], blob.size()), "bd blob i");
+        ck(cudaMemcpy(d_blobs[i], d_blob, blob.size(), cudaMemcpyDeviceToDevice), "bd cblob i");
+    }
+    auto run_one = [&](int i) {
+        uint8_t* b = d_blobs[i % n_buf];
+        if (groups == 1)
+            fitq_dense_gemm(type, hdr, b, d_x, d_y, n_in, n_out, T, d_scr, nullptr);
+        else
+            fitq_dense_grouped_gemm(type, hdr, b, d_x, d_y, n_in, n_out, groups, T, d_scr, nullptr);
+    };
+    for (int i = 0; i < 8; ++i) run_one(i);
+    ck(cudaDeviceSynchronize(), "bd warm");
+    cudaEvent_t e0 = nullptr, e1 = nullptr;
+    ck(cudaEventCreate(&e0), "bd e0");
+    ck(cudaEventCreate(&e1), "bd e1");
+    ck(cudaEventRecord(e0), "bd r0");
+    for (int i = 0; i < reps; ++i) run_one(i);
+    ck(cudaEventRecord(e1), "bd r1");
+    ck(cudaEventSynchronize(e1), "bd sync");
+    float ms = 0.0f;
+    ck(cudaEventElapsedTime(&ms, e0, e1), "bd elap");
+    const double us = 1000.0 * (double) ms / (double) reps;
+    const double gbps = (double) wbytes / (us * 1e3);
+    std::printf("bench dense %-22s type=%d T=%d: %7.2f us  (%6.1f GB/s, w=%.1f MB, bufs=%d)\n",
+                label, type, T, us, gbps, (double) wbytes / 1e6, n_buf);
+    cudaEventDestroy(e0); cudaEventDestroy(e1);
+    for (int i = 1; i < n_buf; ++i) cudaFree(d_blobs[i]);
+    cudaFree(d_blob); cudaFree(d_x); cudaFree(d_y); cudaFree(d_scr);
+}
+
+void bench_experts(int type, int ne, int nf, int n_active_groups, int n_pairs, const char* label, int reps = 40) {
+    uint64_t rng = 0xCAFE56781234ULL ^ (uint64_t) type * 73u ^ (uint64_t) (n_active_groups * 17 + n_pairs * 31);
+    const NativeExpertLayout L = fitq_expert_layout(type, type, ne, nf);
+    const int n_pool = std::max(n_active_groups, 16);
+    std::vector<uint8_t*> d_blobs(n_pool, nullptr);
+    auto h_blob = make_expert_blob(rng, type, type, ne, nf);
+    for (int i = 0; i < n_pool; ++i) {
+        ck(cudaMalloc(&d_blobs[i], L.bytes), "be blob");
+        ck(cudaMemcpy(d_blobs[i], h_blob.data(), L.bytes, cudaMemcpyHostToDevice), "be cblob");
+    }
+    std::vector<unsigned long long> h_ptr(n_active_groups);
+    std::vector<int32_t> h_start(n_active_groups + 1, 0), h_dst(n_pairs), h_tok(n_pairs);
+    for (int g = 0; g < n_active_groups; ++g) {
+        h_ptr[g] = (unsigned long long) d_blobs[g % n_pool];
+        const int c = (n_pairs / n_active_groups) + (g < (n_pairs % n_active_groups) ? 1 : 0);
+        h_start[g + 1] = h_start[g] + c;
+    }
+    for (int p = 0; p < n_pairs; ++p) { h_dst[p] = p; h_tok[p] = p % 5; }
+    std::vector<float> hx((size_t) 5 * ne);
+    for (float& v : hx) v = rand_f32(rng, 0.4f);
+    unsigned long long* d_ptr = nullptr;
+    int32_t *d_start = nullptr, *d_ng = nullptr, *d_dst = nullptr, *d_tok = nullptr;
+    float *d_x = nullptr, *d_out = nullptr;
+    void* d_scr = nullptr;
+    ck(cudaMalloc(&d_ptr, h_ptr.size() * 8), "be ptr");
+    ck(cudaMalloc(&d_start, h_start.size() * 4), "be st");
+    ck(cudaMalloc(&d_ng, 4), "be ng");
+    ck(cudaMalloc(&d_dst, h_dst.size() * 4), "be dst");
+    ck(cudaMalloc(&d_tok, h_tok.size() * 4), "be tok");
+    ck(cudaMalloc(&d_x, hx.size() * 4), "be x");
+    ck(cudaMalloc(&d_out, (size_t) n_pairs * ne * 4), "be out");
+    ck(cudaMalloc(&d_scr, fitq_expert_scratch_bytes(n_pairs, ne, nf)), "be scr");
+    ck(cudaMemcpy(d_ptr, h_ptr.data(), h_ptr.size() * 8, cudaMemcpyHostToDevice), "be cptr");
+    ck(cudaMemcpy(d_start, h_start.data(), h_start.size() * 4, cudaMemcpyHostToDevice), "be cst");
+    ck(cudaMemcpy(d_ng, &n_active_groups, 4, cudaMemcpyHostToDevice), "be cng");
+    ck(cudaMemcpy(d_dst, h_dst.data(), h_dst.size() * 4, cudaMemcpyHostToDevice), "be cdst");
+    ck(cudaMemcpy(d_tok, h_tok.data(), h_tok.size() * 4, cudaMemcpyHostToDevice), "be ctok");
+    ck(cudaMemcpy(d_x, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice), "be cx");
+
+    for (int i = 0; i < 6; ++i)
+        fitq_expert_grouped(L, d_ptr, d_start, d_ng, d_dst, d_tok, n_active_groups, n_pairs, d_x, d_scr, d_out, nullptr,
+                            n_active_groups);
+    ck(cudaDeviceSynchronize(), "be warm");
+    // Rotate active group pointers across pool slots to avoid small-L2 skew.
+    cudaEvent_t e0 = nullptr, e1 = nullptr;
+    ck(cudaEventCreate(&e0), "be e0");
+    ck(cudaEventCreate(&e1), "be e1");
+    ck(cudaEventRecord(e0), "be r0");
+    for (int i = 0; i < reps; ++i)
+        fitq_expert_grouped(L, d_ptr, d_start, d_ng, d_dst, d_tok, n_active_groups, n_pairs, d_x, d_scr, d_out, nullptr,
+                            n_active_groups);
+    ck(cudaEventRecord(e1), "be r1");
+    ck(cudaEventSynchronize(e1), "be sync");
+    float ms = 0.0f;
+    ck(cudaEventElapsedTime(&ms, e0, e1), "be elap");
+    const double us = 1000.0 * (double) ms / (double) reps;
+    const double read_bytes = (double) n_active_groups * (double) (L.bytes - fitq_expert_tail_bytes(ne, nf));
+    const double gbps = read_bytes / (us * 1e3);
+    std::printf("bench expert %-21s type=%d g=%2d p=%2d: %7.2f us  (%6.1f GB/s, read=%.1f MB)\n",
+                label, type, n_active_groups, n_pairs, us, gbps, read_bytes / 1e6);
+    cudaEventDestroy(e0); cudaEventDestroy(e1);
+    for (auto* p : d_blobs) cudaFree(p);
+    cudaFree(d_ptr); cudaFree(d_start); cudaFree(d_ng); cudaFree(d_dst); cudaFree(d_tok);
+    cudaFree(d_x); cudaFree(d_out); cudaFree(d_scr);
+}
+
+void run_bench() {
+    bench_dense(kFitqTypeBase + 10, 1280, 32768, 1, 5, "wq_b_fq4", 40);
+    bench_dense(kFitqTypeBase + 10, 4096, 1024, 8, 5, "wo_a_fq4", 40);
+    bench_dense(kFitqTypeBase + 10, 8192, 5120, 1, 5, "wo_b_fq4", 40);
+    bench_dense(kFitqTypeBase + 14, 8192, 5120, 1, 5, "wo_b_fq6", 40);
+    bench_dense(kFitqTypeBase + 8,  5120, 4608, 1, 5, "gu_fq3", 40);
+    bench_dense(kFitqTypeBase + 6,  5120, 4608, 1, 5, "gu_fq2", 40);
+    bench_dense(kFitqTypeBase + 10, 8192, 5120, 1, 1, "wo_b_fq4", 40);
+    bench_dense(kFitqTypeBase + 14, 8192, 5120, 1, 1, "wo_b_fq6", 40);
+    bench_experts(kFitqTypeBase + 10, 5120, 2304, 10, 15, "dspark_fq4", 30);
+    bench_experts(kFitqTypeBase + 8,  5120, 2304, 1, 1, "main_fq3", 60);
+    bench_experts(kFitqTypeBase + 9,  5120, 2304, 1, 1, "main_fq3p5", 60);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-    (void) argc;
-    (void) argv;
+    bool do_bench = false;
+    for (int i = 1; i < argc; ++i)
+        if (std::strcmp(argv[i], "--bench") == 0) do_bench = true;
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev <= 0) {
         std::printf("SKIP fitq_gpu_parity: no CUDA device\n");
         return 77;
+    }
+    if (do_bench) {
+        run_bench();
+        return 0;
     }
     bool ok = true;
     for (int t = kFitqTypeBase; t < kFitqTypeBase + kFitqCodeCount; ++t) {

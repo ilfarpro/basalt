@@ -132,27 +132,53 @@ __device__ __forceinline__ void fitq_band_ksplit_cta(const uint32_t* w_band, con
     const int blk_step = SplitK ? (kRowsWarps * n_ks) : kRowsWarps;
     for (int blk = blk0; blk < n_blocks; blk += blk_step) {
         int32_t isum[4] = {0, 0, 0, 0};
+        if constexpr (CodeIdx >= 5 && T::W > 16 && T::W <= 32) {
+            const uint32_t* wb = w_band + (size_t) (blk * 8) * (size_t) T::W + lane;
 #pragma unroll
-        for (int p = 0; p < 4; ++p) {
-            const int kt0 = blk * 8 + p * 2;
-            uint32_t af[4];
-            decode_a_pair<CodeIdx>(w_band + (size_t) kt0 * (size_t) T::W, lane, &v4, ws, af);
-            uint32_t bx0 = 0u, bx1 = 0u;
-            if (tok_ok) {
-                const int8_t* ar = a_base + (size_t) (t0 + gid) * (size_t) act_stride_k + (size_t) kt0 * 16;
-                bx0 = *reinterpret_cast<const uint32_t*>(ar + tid * 4);
-                bx1 = *reinterpret_cast<const uint32_t*>(ar + 16 + tid * 4);
+            for (int h = 0; h < 2; ++h) {
+                uint32_t wr[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+                    wr[i] = (T::W == 32 || lane < T::W) ? __ldg(wb + (h * 4 + i) * T::W) : 0u;
+#pragma unroll
+                for (int q = 0; q < 2; ++q) {
+                    const int p = h * 2 + q;
+                    const int kt0 = blk * 8 + p * 2;
+                    uint32_t af[4];
+                    v4.decode_from_reg(wr[2 * q], wr[2 * q], lane, 0, T::wc, af[0], af[1]);
+                    v4.decode_from_reg(wr[2 * q + 1], wr[2 * q + 1], lane, 0, T::wc, af[2], af[3]);
+                    uint32_t bx0 = 0u, bx1 = 0u;
+                    if (tok_ok) {
+                        const int8_t* ar = a_base + (size_t) (t0 + gid) * (size_t) act_stride_k + (size_t) kt0 * 16;
+                        bx0 = __ldg(reinterpret_cast<const uint32_t*>(ar + tid * 4));
+                        bx1 = __ldg(reinterpret_cast<const uint32_t*>(ar + 16 + tid * 4));
+                    }
+                    mma_s8_m16n8k32(isum, af, bx0, bx1);
+                }
             }
-            mma_s8_m16n8k32(isum, af, bx0, bx1);
+        } else {
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const int kt0 = blk * 8 + p * 2;
+                uint32_t af[4];
+                decode_a_pair<CodeIdx>(w_band + (size_t) kt0 * (size_t) T::W, lane, &v4, ws, af);
+                uint32_t bx0 = 0u, bx1 = 0u;
+                if (tok_ok) {
+                    const int8_t* ar = a_base + (size_t) (t0 + gid) * (size_t) act_stride_k + (size_t) kt0 * 16;
+                    bx0 = __ldg(reinterpret_cast<const uint32_t*>(ar + tid * 4));
+                    bx1 = __ldg(reinterpret_cast<const uint32_t*>(ar + 16 + tid * 4));
+                }
+                mma_s8_m16n8k32(isum, af, bx0, bx1);
+            }
         }
-        const float s0 = c0_ok ? sc_base[(size_t) (t0 + tid * 2 + 0) * (size_t) n_sc_blocks + blk] : 0.0f;
-        const float s1 = c1_ok ? sc_base[(size_t) (t0 + tid * 2 + 1) * (size_t) n_sc_blocks + blk] : 0.0f;
+        const float s0 = c0_ok ? __ldg(sc_base + (size_t) (t0 + tid * 2 + 0) * (size_t) n_sc_blocks + blk) : 0.0f;
+        const float s1 = c1_ok ? __ldg(sc_base + (size_t) (t0 + tid * 2 + 1) * (size_t) n_sc_blocks + blk) : 0.0f;
         acc[0] = fmaf((float) isum[0], s0, acc[0]);
         acc[1] = fmaf((float) isum[1], s1, acc[1]);
         acc[2] = fmaf((float) isum[2], s0, acc[2]);
         acc[3] = fmaf((float) isum[3], s1, acc[3]);
-        if (c0_ok) b0 = fmaf(s0, (float) sa_base[(size_t) (t0 + tid * 2 + 0) * (size_t) n_sc_blocks + blk], b0);
-        if (c1_ok) b1 = fmaf(s1, (float) sa_base[(size_t) (t0 + tid * 2 + 1) * (size_t) n_sc_blocks + blk], b1);
+        if (c0_ok) b0 = fmaf(s0, (float) __ldg(sa_base + (size_t) (t0 + tid * 2 + 0) * (size_t) n_sc_blocks + blk), b0);
+        if (c1_ok) b1 = fmaf(s1, (float) __ldg(sa_base + (size_t) (t0 + tid * 2 + 1) * (size_t) n_sc_blocks + blk), b1);
     }
     if (warp > 0) {
 #pragma unroll
@@ -363,7 +389,8 @@ __device__ __forceinline__ void fitq_expert_rows_stage(unsigned bx, unsigned by,
     const int band_global = (int) bx;
     const int bands_per_mat = a.n_out / 16;
     if (band_global >= a.n_mats * bands_per_mat) return;
-    const int m = band_global / bands_per_mat, band = band_global % bands_per_mat;
+    const int m = (band_global >= bands_per_mat) ? 1 : 0;
+    const int band = m ? (band_global - bands_per_mat) : band_global;
     const uint8_t* blob = reinterpret_cast<const uint8_t*>(a.grp_ptr[g]);
     const size_t vec_off = a.grp_vec_off ? (size_t) a.grp_vec_off[g] : a.vec_off;
     const size_t mat_base = (a.grp_mat_off ? (size_t) a.grp_mat_off[g] : a.mat_off) + (size_t) m * a.up_off;
