@@ -137,44 +137,66 @@ int unified_carve_homes(uint64_t host_avail, int main_homes, uint64_t one_each_g
     return raw >= (uint64_t) max_carve ? max_carve : (int) raw;
 }
 
+namespace {
+
+bool split_blocks_dp(const std::vector<uint64_t>& costs, const std::vector<uint64_t>& caps, PeerBlocks& b) {
+    const int L = (int) costs.size(), n = (int) caps.size();
+    if (n < 1 || n > L) return false;
+    // from[c][i]: where card c-1's block starts when the first c cards hold exactly the first i layers, -1: cannot
+    std::vector<std::vector<int>> from((size_t) n + 1, std::vector<int>((size_t) L + 1, -1));
+    from[0][0] = 0;
+    for (int c = 0; c < n; ++c) {
+        const uint64_t cap = caps[(size_t) c];
+        for (int i = 0; i < L; ++i) {
+            if (from[(size_t) c][(size_t) i] < 0) continue;
+            uint64_t sum = 0;
+            for (int j = i; j < L; ++j) {   // card c takes layers [i, j]
+                const uint64_t w = costs[(size_t) j];
+                if (w > cap - sum) break;
+                sum += w;
+                if (from[(size_t) c + 1][(size_t) j + 1] < 0) from[(size_t) c + 1][(size_t) j + 1] = i;
+            }
+        }
+    }
+    if (from[(size_t) n][(size_t) L] < 0) return false;
+    b.lo.assign((size_t) n, 0);
+    b.hi.assign((size_t) n, 0);
+    for (int c = n, i = L; c > 0; --c) {
+        b.hi[(size_t) c - 1] = i;
+        i = from[(size_t) c][(size_t) i];
+        b.lo[(size_t) c - 1] = i;
+    }
+    return true;
+}
+
+}  // namespace
+
 PeerBlocks split_by_bytes(const std::vector<uint64_t>& layer_bytes, const std::vector<uint64_t>& room,
                           const std::vector<uint64_t>& reserves, int n_expert, int& homes) {
     const int L = (int) layer_bytes.size(), n = (int) room.size();
-    auto fill = [&](uint64_t h, PeerBlocks& b) {
-        // from[c][i]: where card c-1's block starts when the first c cards hold exactly the first i layers, -1: cannot
-        std::vector<std::vector<int>> from((size_t) n + 1, std::vector<int>((size_t) L + 1, -1));
-        from[0][0] = 0;
-        for (int c = 0; c < n; ++c) {
-            const uint64_t reserve = (size_t) c < reserves.size() ? reserves[(size_t) c] : 0;
-            const uint64_t cap = room[(size_t) c] > reserve ? room[(size_t) c] - reserve : 0;
-            for (int i = 0; i < L; ++i) {
-                if (from[(size_t) c][(size_t) i] < 0) continue;
-                uint64_t sum = 0;
-                for (int j = i; j < L; ++j) {   // card c takes layers [i, j]
-                    sum += layer_bytes[(size_t) j];
-                    if (h * sum > cap) break;
-                    if (from[(size_t) c + 1][(size_t) j + 1] < 0) from[(size_t) c + 1][(size_t) j + 1] = i;
-                }
-            }
-        }
-        if (from[(size_t) n][(size_t) L] < 0) return false;
-        b.lo.assign((size_t) n, 0);
-        b.hi.assign((size_t) n, 0);
-        for (int c = n, i = L; c > 0; --c) {
-            b.hi[(size_t) c - 1] = i;
-            i = from[(size_t) c][(size_t) i];
-            b.lo[(size_t) c - 1] = i;
-        }
-        return true;
-    };
     homes = 0;
     PeerBlocks best = split_layers(L, n > 0 ? n : 1);
     if (n < 1 || n > L) return best;
+    std::vector<uint64_t> caps((size_t) n, 0);
+    for (int c = 0; c < n; ++c) {
+        const uint64_t reserve = (size_t) c < reserves.size() ? reserves[(size_t) c] : 0;
+        caps[(size_t) c] = room[(size_t) c] > reserve ? room[(size_t) c] - reserve : 0;
+    }
+    std::vector<uint64_t> costs((size_t) L, 0);
     int lo = 1, hi = n_expert;
     PeerBlocks b;
     while (lo <= hi) {
         const int mid = lo + (hi - lo) / 2;
-        if (fill((uint64_t) mid, b)) {
+        const uint64_t h = (uint64_t) mid;
+        bool overflow = false;
+        for (int l = 0; l < L; ++l) {
+            if (layer_bytes[(size_t) l] > 0 && h > UINT64_MAX / layer_bytes[(size_t) l]) {
+                overflow = true;
+                break;
+            }
+            costs[(size_t) l] = h * layer_bytes[(size_t) l];
+        }
+        if (!overflow && split_blocks_dp(costs, caps, b)) {
             homes = mid;
             best = b;
             lo = mid + 1;
@@ -224,7 +246,8 @@ int compact_peer_slots(const PeerBlocks& blocks, const std::vector<std::vector<u
         return 0;
     int best = n_expert;
     for (size_t c = 0; c < blocks.lo.size(); ++c) {
-        const uint64_t cap = room[c] > reserve[c] + read_past ? room[c] - reserve[c] - read_past : 0;
+        const uint64_t keep = reserve[c] <= UINT64_MAX - read_past ? reserve[c] + read_past : UINT64_MAX;
+        const uint64_t cap = room[c] > keep ? room[c] - keep : 0;
         int max_c = n_expert;
         for (int l = blocks.lo[c]; l < blocks.hi[c]; ++l) {
             if (l < 0 || l >= (int) ranked_bytes.size()) return 0;
@@ -247,6 +270,93 @@ int compact_peer_slots(const PeerBlocks& blocks, const std::vector<std::vector<u
         best = std::min(best, h);
     }
     return best;
+}
+
+CompactPeerPlan compact_peer_plan(const std::vector<std::vector<uint64_t>>& ranked_bytes,
+                                  const std::vector<int>& rank_offset, const std::vector<uint64_t>& room,
+                                  const std::vector<uint64_t>& reserve, int n_expert, uint64_t read_past) {
+    CompactPeerPlan out;
+    const int L = (int) ranked_bytes.size();
+    const int n = (int) room.size();
+    if (L <= 0 || n < 1 || n > L || room.size() != reserve.size() || n_expert <= 0) return out;
+    std::vector<uint64_t> caps((size_t) n, 0);
+    for (int c = 0; c < n; ++c) {
+        const uint64_t keep = reserve[(size_t) c] <= UINT64_MAX - read_past ? reserve[(size_t) c] + read_past : UINT64_MAX;
+        caps[(size_t) c] = room[(size_t) c] > keep ? room[(size_t) c] - keep : 0;
+    }
+    std::vector<int> off((size_t) L, 0), avail((size_t) L, 0);
+    int max_floor = n_expert;
+    int max_any = 0;
+    for (int l = 0; l < L; ++l) {
+        off[(size_t) l] = l < (int) rank_offset.size() ? std::max(0, rank_offset[(size_t) l]) : 0;
+        avail[(size_t) l] = std::max(0, std::min(n_expert, (int) ranked_bytes[(size_t) l].size()) - off[(size_t) l]);
+        max_floor = std::min(max_floor, avail[(size_t) l]);
+        max_any = std::max(max_any, avail[(size_t) l]);
+    }
+    if (max_floor <= 0) return out;
+    // Build prefix sums of 256B-aligned blob sizes starting at rank_offset[l] for O(1) cost queries in DP and expansion.
+    const size_t stride = (size_t) max_any + 1;
+    std::vector<uint64_t> pref((size_t) L * stride, 0);
+    for (int l = 0; l < L; ++l) {
+        uint64_t* row = pref.data() + (size_t) l * stride;
+        const int al = avail[(size_t) l];
+        for (int k = 0; k < al; ++k) {
+            const uint64_t b = ranked_bytes[(size_t) l][(size_t) (off[(size_t) l] + k)];
+            const uint64_t aligned = (b + 255) / 256 * 256;
+            row[(size_t) k + 1] = row[(size_t) k] <= UINT64_MAX - aligned ? row[(size_t) k] + aligned : UINT64_MAX;
+        }
+    }
+    // Step 1: maximize the uniform floor `floor_h` across all contiguous splits into `n` non-empty card blocks.
+    int floor_h = 0;
+    PeerBlocks best_blocks;
+    std::vector<uint64_t> costs((size_t) L, 0);
+    PeerBlocks cand;
+    int lo = 1, hi = max_floor;
+    while (lo <= hi) {
+        const int mid = lo + (hi - lo) / 2;
+        for (int l = 0; l < L; ++l) costs[(size_t) l] = pref[(size_t) l * stride + (size_t) mid];
+        if (split_blocks_dp(costs, caps, cand)) {
+            floor_h = mid;
+            best_blocks = cand;
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if (floor_h <= 0) return out;
+    // Step 2: independently grow each card's uniform per-layer home count within its own block to consume leftover VRAM.
+    out.blocks = std::move(best_blocks);
+    out.card_homes.assign((size_t) n, floor_h);
+    out.per_layer.assign((size_t) L, floor_h);
+    out.min_homes = n_expert;
+    out.max_homes = 0;
+    for (int c = 0; c < n; ++c) {
+        const int blo = out.blocks.lo[(size_t) c];
+        const int bhi = out.blocks.hi[(size_t) c];
+        const uint64_t cap = caps[(size_t) c];
+        int max_c = n_expert;
+        for (int l = blo; l < bhi; ++l) max_c = std::min(max_c, avail[(size_t) l]);
+        int h = floor_h;
+        while (h < max_c) {
+            uint64_t next_total = 0;
+            bool fits = true;
+            for (int l = blo; l < bhi; ++l) {
+                const uint64_t cost_l = pref[(size_t) l * stride + (size_t) (h + 1)];
+                if (cost_l > cap - next_total) {
+                    fits = false;
+                    break;
+                }
+                next_total += cost_l;
+            }
+            if (!fits) break;
+            ++h;
+        }
+        out.card_homes[(size_t) c] = h;
+        for (int l = blo; l < bhi; ++l) out.per_layer[(size_t) l] = h;
+        out.min_homes = std::min(out.min_homes, h);
+        out.max_homes = std::max(out.max_homes, h);
+    }
+    return out;
 }
 
 std::vector<int64_t> layer_slots(int64_t per_layer, const std::vector<float>& weights, int64_t lo, int64_t hi) {

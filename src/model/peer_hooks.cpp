@@ -95,8 +95,10 @@ std::string peer_part(const PeerPlacement& p, size_t card, int stage_layers) {
     std::string part;
     char b[96];
     if (card < p.first.size() && p.end[card] > p.first[card]) {
-        std::snprintf(b, sizeof b, "%lld experts, layers %d-%d", (long long) (p.end[card] - p.first[card]) * p.homes, p.first[card],
-                      p.end[card] - 1);
+        const int64_t cnt = (card < p.card_experts.size() && p.card_experts[card] > 0)
+                                ? p.card_experts[card]
+                                : (int64_t) (p.end[card] - p.first[card]) * p.homes;
+        std::snprintf(b, sizeof b, "%lld experts, layers %d-%d", (long long) cnt, p.first[card], p.end[card] - 1);
         part = b;
     } else if (card < p.held.size() && p.held[card] > 0) {
         std::snprintf(b, sizeof b, "%lld experts (%s)", (long long) p.held[card], gib(p.bytes[card]).c_str());

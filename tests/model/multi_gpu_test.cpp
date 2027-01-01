@@ -331,6 +331,10 @@ int main() {
         p = deal_peers(c, s, {0, 50 + 2 * 700, 50 + 2 * 300}, err);
         CHECK(err.empty() && p.homes == 2 && p.end[1] == 7 && p.first[2] == 7 && p.end[2] == 10);
         CHECK_EQ(peer_part(p, 2, 0), "6 experts, layers 7-9");
+        PeerPlacement p_exact = p;
+        p_exact.card_experts = {0, 17, 9};
+        CHECK_EQ(peer_part(p_exact, 1, 0), "17 experts, layers 0-6");
+        CHECK_EQ(peer_part(p_exact, 2, 0), "9 experts, layers 7-9");
         p = deal_peers(c, s, {0, 1450, 1450}, err);
         CHECK(err.empty() && p.homes == 2 && p.end[1] == 3 && p.first[2] == 3);
         c.given = {0.5, 0.375, 0.125};   // the peers 3:1 of their 2900 bytes: the second keeps 725

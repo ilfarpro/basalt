@@ -390,6 +390,20 @@ int compact_peer_slots(const PeerBlocks& blocks, const std::vector<std::vector<u
                        const std::vector<int>& rank_offset, const std::vector<uint64_t>& room,
                        const std::vector<uint64_t>& reserve, int n_expert, uint64_t read_past = 64);
 
+/// Compact per-expert peer placement over contiguous card blocks: maximizes the uniform floor `min_homes` across all
+/// contiguous splits using exact 256B-aligned blob sums, then expands each card independently within its own block to
+/// fill its remaining headroom (`room[c] - reserve[c] - read_past`). Single-peer layouts remain uniform across layers.
+struct CompactPeerPlan {
+    PeerBlocks blocks;            ///< contiguous layer blocks [lo[c], hi[c]) for each peer card
+    std::vector<int> card_homes;  ///< [card] peer home count per layer within card c's block
+    std::vector<int> per_layer;   ///< [layer] peer home count (= card_homes[owner_of(blocks, layer)])
+    int min_homes = 0;            ///< min(per_layer), 0 when infeasible
+    int max_homes = 0;            ///< max(per_layer), 0 when infeasible
+};
+CompactPeerPlan compact_peer_plan(const std::vector<std::vector<uint64_t>>& ranked_bytes,
+                                  const std::vector<int>& rank_offset, const std::vector<uint64_t>& room,
+                                  const std::vector<uint64_t>& reserve, int n_expert, uint64_t read_past = 64);
+
 /// Slots per layer in proportion to `weights` (one per layer), `per_layer` a layer on average: the same total as every layer
 /// holding `per_layer`, each layer within [lo, hi]. Shares are rounded down, then the slots left go one at a time to the
 /// layers furthest below their exact share (the lower layer first on a tie), so the same weights always give the same

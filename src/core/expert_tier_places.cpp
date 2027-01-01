@@ -84,23 +84,47 @@ void ExpertTier::init_ram_classes() {
     if (!any) ram_class_caps_.clear();
 }
 
-uint64_t ExpertTier::tiered_ram_bytes_for(const core::policy::Homes& h, const std::vector<int64_t>& base_counts) const {
+core::policy::Homes ExpertTier::homes_at_with(int layer, const core::policy::Homes& base,
+                                              const std::vector<int>* peer_override) const {
+    core::policy::Homes h = base;
+    int p_n = -1;
+    if (peer_override && !peer_override->empty() && layer >= 0 && (size_t) layer < peer_override->size())
+        p_n = (*peer_override)[(size_t) layer];
+    else if (base.peer > 0 && !peers_.empty() && !split_.on() && !peer_lo_.empty() && layer >= 0 && layer < n_layers_)
+        p_n = peer_slot_n(layer);
+    if (p_n < 0) return h;
+    h.peer = p_n;
+    const int left = std::max(0, n_expert_ - h.main - h.peer);
+    if (h.file == 0) {
+        h.ram = left;
+    } else if (h.ram > left) {
+        h.ram = left;
+        h.file = 0;
+    } else {
+        h.file = left - h.ram;
+    }
+    return h;
+}
+
+uint64_t ExpertTier::tiered_ram_bytes_for(const core::policy::Homes& h, const std::vector<int64_t>& base_counts,
+                                          const std::vector<int>* peer_override) const {
     if (h.ram <= 0) return 0;
     const bool want_spare = h.file > 0 || h.main > 0 || h.peer > 0;
     uint64_t sum = 0;
     std::vector<uint64_t> all, off_gpu, held;
     for (int l = 0; l < n_layers_; ++l) {
+        const core::policy::Homes hl = homes_at_with(l, h, peer_override);
         if ((size_t) l >= ram_class_caps_.size() || ram_class_caps_[(size_t) l].empty()) {
-            sum += s_.layers[(size_t) l].blob_bytes * (uint64_t) (h.ram + (want_spare ? 1 : 0));
+            sum += s_.layers[(size_t) l].blob_bytes * (uint64_t) (hl.ram + (want_spare ? 1 : 0));
             continue;
         }
-        const int copies = h.main > 0 || (size_t) l >= base_counts.size() ? 0 : (int) base_counts[(size_t) l];
+        const int copies = hl.main > 0 || (size_t) l >= base_counts.size() ? 0 : (int) base_counts[(size_t) l];
         all.clear();
         off_gpu.clear();
         held.clear();
         for (int r = 0; r < n_expert_; ++r) {
             const uint64_t b = blob_bytes_at(l, ranked(l, r));
-            const core::policy::Place at = core::policy::place_of_rank(h, copies, r);
+            const core::policy::Place at = core::policy::place_of_rank(hl, copies, r);
             all.push_back(b);
             if (at == core::policy::Place::Ram || at == core::policy::Place::File) off_gpu.push_back(b);
             if (at == core::policy::Place::Ram) held.push_back(b);
@@ -119,6 +143,20 @@ int ExpertTier::tiered_ram_places(uint64_t room, int dev_homes) const {
     while (lo < hi) {
         const int mid = lo + (hi - lo + 1) / 2;
         if (tiered_ram_bytes(dev_homes, mid) <= room) lo = mid;
+        else hi = mid - 1;
+    }
+    return lo;
+}
+
+int ExpertTier::tiered_ram_places_for(uint64_t room, int main_homes, const std::vector<int>& peer_per_layer) const {
+    int min_peer = peer_per_layer.empty() ? 0 : peer_per_layer[0];
+    for (int p : peer_per_layer) min_peer = std::min(min_peer, p);
+    const int dev_min = std::min(n_expert_, main_homes + min_peer);
+    int lo = 0, hi = std::max(0, n_expert_ - dev_min - 1);
+    while (lo < hi) {
+        const int mid = lo + (hi - lo + 1) / 2;
+        const core::policy::Homes h{main_homes, min_peer, mid, std::max(0, n_expert_ - main_homes - min_peer - mid)};
+        if (tiered_ram_bytes_for(h, {}, &peer_per_layer) <= room) lo = mid;
         else hi = mid - 1;
     }
     return lo;
@@ -177,10 +215,11 @@ int32_t ExpertTier::take_home_place(int layer, int incoming_e, uint64_t need_byt
 }
 
 std::vector<uint64_t> ExpertTier::swap_sizes(int layer) const {
-    const bool inc_peer = peer_compact_ && homes_.peer > 0 && !lead_on_;
-    const int copies = homes_.main > 0 ? 0 : (int) base_n(layer);
+    const core::policy::Homes hl = homes_at(layer);
+    const bool inc_peer = peer_compact_ && hl.peer > 0 && !lead_on_;
+    const int copies = hl.main > 0 ? 0 : (int) base_n(layer);
     return core::policy::swap_sizes_of_ranks(
-        homes_, n_expert_, [&](int r) { return blob_bytes_at(layer, ranked(layer, r)); }, copies, inc_peer);
+        hl, n_expert_, [&](int r) { return blob_bytes_at(layer, ranked(layer, r)); }, copies, inc_peer);
 }
 
 uint64_t ExpertTier::plan_home_swaps(bool any_per_expert, uint64_t base_ram_bytes, uint64_t swap_ram_room) {

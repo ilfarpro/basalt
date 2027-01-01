@@ -289,8 +289,17 @@ public:
     }
     /// VRAM to keep free on the zero-based peer in peers().
     uint64_t peer_reserve_bytes(size_t peer) const { return (uint64_t) s_.peer_reserve_for(peer) << 20; }
-    /// Number of peer homes per layer (0 without peers) and whether v8 compact per-expert peer slots are active.
+    /// Minimum peer homes per layer across all layers (0 without peers).
     int peer_homes() const { return homes_.peer; }
+    /// Peer homes for `layer` (equals `peer_homes()` when uniform across layers).
+    int peer_homes_at(int layer) const { return peer_slot_n(layer); }
+    /// Maximum peer homes across all layers (equals `peer_homes()` when uniform across layers).
+    int peer_homes_max() const {
+        if (peer_lo_.empty()) return homes_.peer;
+        int m = 0;
+        for (int l = 0; l < n_layers_; ++l) m = std::max(m, peer_slot_n(l));
+        return m;
+    }
     /// Main card homes per layer (the same in every layer).
     int main_card_homes() const { return homes_.main; }
     /// Card and RAM tables indexed by layer * n_expert + e, with -1 for absent experts. Compare to detect moves.
@@ -383,6 +392,7 @@ private:
         int copies = 0, main_homes = 0, uniform_peer_slots = 0, peer_slots = 0;
         void* early_vram_guard = nullptr;
         std::vector<std::vector<uint64_t>> ranked_bytes;
+        core::policy::CompactPeerPlan peer_plan;
         OpenProbe() = default;
         OpenProbe(const OpenProbe&) = delete;
         OpenProbe& operator=(const OpenProbe&) = delete;
@@ -396,7 +406,9 @@ private:
     int copies_in(const OpenProbe& p, uint64_t room) const;
     int main_homes_in(const OpenProbe& p, uint64_t room) const;
     uint64_t cold_ram_bytes(int homed) const;
-    int peer_compact_count(OpenProbe& p, const std::vector<int>& rank_offset) const;
+    uint64_t cold_ram_bytes_for(int main_homes, const std::vector<int>& peer_per_layer) const;
+    core::policy::CompactPeerPlan peer_compact_plan(OpenProbe& p, const std::vector<int>& rank_offset) const;
+    void set_peer_layout(const core::policy::CompactPeerPlan& plan);
     bool probe_open(const Reserve& reserve, float* h_rows, uint64_t planned_vram_on_dev, OpenProbe& p, std::string& err);
     bool finish_open(OpenProbe& p, core::policy::Homes homes, int ram_slots, int ram_cap, uint64_t avail,
                      uint64_t usable, uint64_t eff_ram_reserve, uint64_t tier_extra, uint64_t est_ram_bytes,
@@ -502,9 +514,11 @@ private:
     void init_ram_classes();
     /// The RAM tier's bytes under size classes: of placement `h` with `base_counts` copies a layer, or of `ram_slots`
     /// experts a layer behind `dev_homes` on the cards; and the most such experts, short of all of them, that `room` holds.
-    uint64_t tiered_ram_bytes_for(const core::policy::Homes& h, const std::vector<int64_t>& base_counts) const;
+    uint64_t tiered_ram_bytes_for(const core::policy::Homes& h, const std::vector<int64_t>& base_counts,
+                                  const std::vector<int>* peer_override = nullptr) const;
     uint64_t tiered_ram_bytes(int dev_homes, int ram_slots) const;
     int tiered_ram_places(uint64_t room, int dev_homes) const;
+    int tiered_ram_places_for(uint64_t room, int main_homes, const std::vector<int>& peer_per_layer) const;
     /// Whether a copy on its way to a card reads (layer, e)'s RAM place.
     bool ram_in_flight(int layer, int e) const;
     /// Whether pinned expert `v` can leave tiered `layer`'s RAM for a home: the file still has it, and nothing reads it now.
@@ -783,13 +797,32 @@ private:
         return std::min<uint64_t>(s_.peer_prefill_reserve_bytes, room / 10);
     }
     core::policy::PeerBlocks blocks_;             ///< card c holds the second-card homes of layers [lo[c], hi[c])
+    std::vector<int64_t> peer_lo_;                ///< [layer] first global peer slot; [n_layers] total (empty: uniform homes_.peer)
     core::policy::PeerSplit split_;               ///< split homes: every card holds a share of every layer (else empty)
+    int peer_slot_n(int layer) const {
+        if (!peer_lo_.empty() && layer >= 0 && layer < n_layers_)
+            return (int) (peer_lo_[(size_t) layer + 1] - peer_lo_[(size_t) layer]);
+        return homes_.peer;
+    }
+    int64_t peer_slot_lo(int layer) const {
+        if (!peer_lo_.empty() && layer >= 0 && layer < n_layers_)
+            return peer_lo_[(size_t) layer];
+        return (int64_t) layer * homes_.peer;
+    }
+    core::policy::Homes homes_at_with(int layer, const core::policy::Homes& base,
+                                      const std::vector<int>* peer_override) const;
+    core::policy::Homes homes_at(int layer) const { return homes_at_with(layer, homes_, nullptr); }
     /// The device address of (layer, e) on the second card holding it, or null.
     const uint8_t* peer_blob(int layer, int e) const;
     /// Peer rank n of `layer`: the card holding it and its slot in that card's own numbering.
     int peer_card_of(int layer, int n) const { return split_.on() ? split_.card[(size_t) n] : layer_card_[(size_t) layer]; }
     int32_t peer_local_of(int layer, int n) const {
-        return split_.on() ? split_.local(layer, n) : core::policy::local_slot(blocks_, homes_.peer, layer, n);
+        if (split_.on()) return split_.local(layer, n);
+        if (!peer_lo_.empty()) {
+            const int c = layer_card_[(size_t) layer];
+            return (int32_t) ((peer_lo_[(size_t) layer] - peer_lo_[(size_t) blocks_.lo[(size_t) c]]) + n);
+        }
+        return core::policy::local_slot(blocks_, homes_.peer, layer, n);
     }
     std::vector<int> layer_card_;           ///< [layer] its card in peers_ / shares_
     std::vector<prefill::ShareRates> rates_;    ///< [layer]

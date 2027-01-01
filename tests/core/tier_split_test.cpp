@@ -295,6 +295,139 @@ int main() {
         }
     }
 
+    // compact_peer_plan: optimal compact block split + per-card expansion for equal and asymmetric peers
+    {
+        const uint64_t MiB = 1ull << 20, GiB = 1ull << 30;
+        auto block_used = [](const std::vector<std::vector<uint64_t>>& rb, const std::vector<int>& off, int lo, int hi,
+                             int h) {
+            uint64_t s = 0;
+            for (int l = lo; l < hi; ++l)
+                for (int k = 0; k < h; ++k) s += (rb[(size_t) l][(size_t) (off[(size_t) l] + k)] + 255) / 256 * 256;
+            return s;
+        };
+        auto check_plan_invariants = [&](const CompactPeerPlan& pl, const std::vector<std::vector<uint64_t>>& rb,
+                                         const std::vector<int>& off, const std::vector<uint64_t>& rooms,
+                                         const std::vector<uint64_t>& reserves, uint64_t read_past = 64) {
+            const int L = (int) rb.size();
+            const size_t C = rooms.size();
+            CHECK(pl.min_homes > 0 && pl.max_homes >= pl.min_homes);
+            CHECK(pl.blocks.lo.size() == C && pl.blocks.hi.size() == C && pl.card_homes.size() == C);
+            CHECK((int) pl.per_layer.size() == L);
+            CHECK(pl.blocks.lo[0] == 0 && pl.blocks.hi.back() == L);
+            int mn = 1 << 30, mx = 0;
+            for (size_t c = 0; c < C; ++c) {
+                CHECK(pl.blocks.hi[c] > pl.blocks.lo[c]);
+                CHECK(c == 0 || pl.blocks.lo[c] == pl.blocks.hi[c - 1]);
+                const uint64_t cap = rooms[c] > reserves[c] + read_past ? rooms[c] - reserves[c] - read_past : 0;
+                const uint64_t used = block_used(rb, off, pl.blocks.lo[c], pl.blocks.hi[c], pl.card_homes[c]);
+                CHECK(used <= cap);
+                // Cannot add one more uniform expert per layer on this card without exceeding cap or expert count.
+                bool has_next = true;
+                for (int l = pl.blocks.lo[c]; l < pl.blocks.hi[c]; ++l)
+                    if (off[(size_t) l] + pl.card_homes[c] >= (int) rb[(size_t) l].size()) has_next = false;
+                if (has_next) CHECK(block_used(rb, off, pl.blocks.lo[c], pl.blocks.hi[c], pl.card_homes[c] + 1) > cap);
+                for (int l = pl.blocks.lo[c]; l < pl.blocks.hi[c]; ++l)
+                    CHECK(pl.per_layer[(size_t) l] == pl.card_homes[c]);
+                mn = std::min(mn, pl.card_homes[c]);
+                mx = std::max(mx, pl.card_homes[c]);
+            }
+            CHECK(pl.min_homes == mn && pl.max_homes == mx);
+        };
+
+        // 1. Infeasible & overflow edge cases
+        {
+            const std::vector<std::vector<uint64_t>> rb(2, std::vector<uint64_t>(4, 4 * MiB));
+            const std::vector<int> off(2, 0);
+            CHECK(compact_peer_plan(rb, off, {10 * MiB}, {10 * MiB}, 4).min_homes == 0);
+            CHECK(compact_peer_plan(rb, off, {64 * GiB, 64 * GiB, 64 * GiB}, {0, 0, 0}, 4).min_homes == 0);
+            CHECK(compact_peer_plan(rb, {4, 0}, {64 * GiB}, {0}, 4).min_homes == 0);
+            CHECK(compact_peer_plan(rb, off, {UINT64_MAX}, {UINT64_MAX - 10}, 4, 64).min_homes == 0);
+            CHECK(compact_peer_plan(rb, off, {64 * GiB}, {0, 0}, 4).min_homes == 0);
+        }
+
+        // 2. Single peer matches compact_peer_slots and stays uniform across layers
+        {
+            std::vector<std::vector<uint64_t>> rb(4, std::vector<uint64_t>(12, 4 * MiB));
+            for (int l = 0; l < 4; ++l) {
+                rb[l][0] = 12 * MiB;
+                for (int r = 6; r < 12; ++r) rb[l][r] = 8 * MiB;
+            }
+            const std::vector<int> off(4, 2);
+            const uint64_t res = 10 * MiB;
+            const std::vector<uint64_t> rooms = {res + 96 * MiB + 64};
+            const CompactPeerPlan pl = compact_peer_plan(rb, off, rooms, {res}, 12);
+            check_plan_invariants(pl, rb, off, rooms, {res});
+            const int sc = compact_peer_slots(split_layers(4, 1), rb, off, rooms, {res}, 12);
+            CHECK(pl.min_homes == sc && pl.max_homes == sc && pl.card_homes[0] == sc);
+        }
+
+        // 3. Three equal 16 GiB peer cards with growing layer sizes (lighter early layers, heavier late layers):
+        //    per-card expansion fills earlier cards past the uniform floor `min_homes`.
+        {
+            std::vector<std::vector<uint64_t>> rb(40, std::vector<uint64_t>(384, 0));
+            std::vector<uint64_t> max_lb(40, 0);
+            for (int l = 0; l < 40; ++l) {
+                const uint64_t base = (uint64_t) (4 + (l * 8) / 40) * MiB;
+                for (int r = 0; r < 384; ++r) rb[l][r] = base + (uint64_t) ((r % 3) * 512 * 1024);
+                max_lb[l] = base + 1024 * 1024 + (uint64_t) (l % 2 ? 2 * MiB : 0);
+            }
+            const std::vector<int> off(40, 9);
+            const std::vector<uint64_t> rooms(3, 14 * GiB);
+            const std::vector<uint64_t> reserves(3, 1 * GiB);
+            const CompactPeerPlan pl = compact_peer_plan(rb, off, rooms, reserves, 384);
+            check_plan_invariants(pl, rb, off, rooms, reserves);
+            int uni_h = 0;
+            const PeerBlocks ub = split_by_bytes(max_lb, rooms, reserves, 384, uni_h);
+            const int cmp_uni = compact_peer_slots(ub, rb, off, rooms, reserves, 384);
+            CHECK(pl.min_homes >= cmp_uni);
+            int64_t total = 0;
+            for (int h : pl.per_layer) total += h;
+            CHECK(total > (int64_t) cmp_uni * 40);
+        }
+
+        // 4. Asymmetric 24 GB + 16 GB and 16 GB + 24 GB peers: both orders keep floor optimal and fill both cards.
+        {
+            std::vector<std::vector<uint64_t>> rb(24, std::vector<uint64_t>(256, 0));
+            for (int l = 0; l < 24; ++l) {
+                const uint64_t base = (uint64_t) (6 + (l * 6) / 24) * MiB;
+                for (int r = 0; r < 256; ++r) rb[l][r] = base + (uint64_t) ((r % 4) * 300 * 1024);
+            }
+            const std::vector<int> off(24, 8);
+            const std::vector<uint64_t> reserves(2, 1 * GiB);
+            const CompactPeerPlan pl_a = compact_peer_plan(rb, off, {23 * GiB, 15 * GiB}, reserves, 256);
+            check_plan_invariants(pl_a, rb, off, {23 * GiB, 15 * GiB}, reserves);
+            CHECK(pl_a.blocks.hi[0] - pl_a.blocks.lo[0] > pl_a.blocks.hi[1] - pl_a.blocks.lo[1]);
+            const CompactPeerPlan pl_b = compact_peer_plan(rb, off, {15 * GiB, 23 * GiB}, reserves, 256);
+            check_plan_invariants(pl_b, rb, off, {15 * GiB, 23 * GiB}, reserves);
+            CHECK(pl_b.blocks.hi[0] - pl_b.blocks.lo[0] < pl_b.blocks.hi[1] - pl_b.blocks.lo[1]);
+        }
+
+        // 5. Dense global and local slot indexing with unequal card_homes matches bijectively across all cards.
+        {
+            std::vector<std::vector<uint64_t>> rb(10, std::vector<uint64_t>(100, 10 * MiB));
+            for (int l = 0; l < 5; ++l)
+                for (int r = 0; r < 100; ++r) rb[l][r] = 5 * MiB;
+            const std::vector<int> off(10, 0);
+            const std::vector<uint64_t> rooms = {100 * MiB + 64, 100 * MiB + 64};
+            const std::vector<uint64_t> reserves = {0, 0};
+            const CompactPeerPlan pl = compact_peer_plan(rb, off, rooms, reserves, 100);
+            check_plan_invariants(pl, rb, off, rooms, reserves);
+            std::vector<int64_t> peer_lo(11, 0);
+            for (int l = 0; l < 10; ++l) peer_lo[(size_t) l + 1] = peer_lo[(size_t) l] + pl.per_layer[(size_t) l];
+            int64_t total_local = 0;
+            for (size_t c = 0; c < 2; ++c) {
+                const int64_t span = peer_lo[(size_t) pl.blocks.hi[c]] - peer_lo[(size_t) pl.blocks.lo[c]];
+                std::set<int64_t> seen;
+                for (int l = pl.blocks.lo[c]; l < pl.blocks.hi[c]; ++l)
+                    for (int n = 0; n < pl.per_layer[(size_t) l]; ++n)
+                        seen.insert((peer_lo[(size_t) l] - peer_lo[(size_t) pl.blocks.lo[c]]) + n);
+                CHECK((int64_t) seen.size() == span && *seen.begin() == 0 && *seen.rbegin() == span - 1);
+                total_local += span;
+            }
+            CHECK(total_local == peer_lo.back());
+        }
+    }
+
     // counts: a block deal of 368 homes over 11 and 17 equal layers gives each card the most slots a layer that fit its bytes
     {
         const uint64_t u = 3 * 1024 * 1024;

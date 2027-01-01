@@ -23,7 +23,7 @@ ExpertTier::OpenProbe::OpenProbe(OpenProbe&& o) noexcept
       avail_ram_room(o.avail_ram_room), swap_ram_room(o.swap_ram_room), unified(o.unified),
       any_per_expert(o.any_per_expert), copies(o.copies), main_homes(o.main_homes),
       uniform_peer_slots(o.uniform_peer_slots), peer_slots(o.peer_slots), early_vram_guard(o.early_vram_guard),
-      ranked_bytes(std::move(o.ranked_bytes)) {
+      ranked_bytes(std::move(o.ranked_bytes)), peer_plan(std::move(o.peer_plan)) {
     o.early_vram_guard = nullptr;
 }
 
@@ -69,9 +69,11 @@ int ExpertTier::main_homes_in(const OpenProbe& p, uint64_t room) const {
     return n;
 }
 
-uint64_t ExpertTier::cold_ram_bytes(int homed) const {
+uint64_t ExpertTier::cold_ram_bytes_for(int main_homes, const std::vector<int>& peer_per_layer) const {
     uint64_t sum = 0;
     for (int l = 0; l < n_layers_; ++l) {
+        const int peer_l = (!peer_per_layer.empty() && (size_t) l < peer_per_layer.size()) ? peer_per_layer[(size_t) l] : 0;
+        const int homed = std::min(n_expert_, main_homes + peer_l);
         if (has_per_expert(l)) {
             for (int r = homed; r < n_expert_; ++r) sum += blob_bytes_at(l, ranked(l, r));
         } else {
@@ -82,6 +84,8 @@ uint64_t ExpertTier::cold_ram_bytes(int homed) const {
     }
     return sum;
 }
+
+uint64_t ExpertTier::cold_ram_bytes(int homed) const { return cold_ram_bytes_for(homed, {}); }
 
 bool ExpertTier::open_split(const std::vector<SplitStage>& stages, core::LoadPlan& reads, std::string& err) {
     if (stages.empty()) return true;

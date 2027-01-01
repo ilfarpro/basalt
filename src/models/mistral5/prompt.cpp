@@ -140,14 +140,15 @@ bool PromptPath::open_bounce(std::string& err) {
             return false;
         }
     }
-    const size_t bytes = (size_t) 2 * tier->peer_homes() * m_.stage_slot();
+    const int bounce_n = tier->peer_homes_max();
+    const size_t bytes = (size_t) 2 * bounce_n * m_.stage_slot();
     if (!ok || cudaHostAlloc((void**) &bounce_.host, bytes, cudaHostAllocPortable) != cudaSuccess) {
         cudaGetLastError();
         bounce_.host = nullptr;
         err = "cannot pin the prompt's bounce of the second card's experts (" + std::to_string(bytes >> 20) + " MiB)";
         return false;
     }
-    bounce_.n = tier->peer_homes();
+    bounce_.n = bounce_n;
     return true;
 }
 
