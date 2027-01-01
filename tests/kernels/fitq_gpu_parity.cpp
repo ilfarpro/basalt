@@ -665,6 +665,8 @@ void run_bench() {
     bench_dense(kFitqTypeBase + 10, 1280, 32768, 1, 5, "wq_b_fq4", 40);
     bench_dense(kFitqTypeBase + 10, 4096, 1024, 8, 5, "wo_a_fq4", 40);
     bench_dense(kFitqTypeBase + 10, 8192, 5120, 1, 5, "wo_b_fq4", 40);
+    bench_dense(kFitqTypeBase + 12, 8192, 5120, 1, 5, "wo_b_fq5", 40);
+    bench_dense(kFitqTypeBase + 13, 8192, 5120, 1, 5, "wo_b_fq5p5", 40);
     bench_dense(kFitqTypeBase + 14, 8192, 5120, 1, 5, "wo_b_fq6", 40);
     bench_dense(kFitqTypeBase + 8,  5120, 4608, 1, 5, "gu_fq3", 40);
     bench_dense(kFitqTypeBase + 6,  5120, 4608, 1, 5, "gu_fq2", 40);

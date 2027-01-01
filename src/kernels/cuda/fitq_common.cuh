@@ -242,6 +242,26 @@ struct FitqV4Lane : private FitqFine3Lane<FitqTraits<CodeIdx>::f_bits == 3>,
         k1 = kK1[ph];
     }
 
+    // Direct index variant for W > 32 (separate wc/wf loads, wf_off == 0) to keep bcda09d36's CodeIdx 14 schedule.
+    template <int Half>
+    __device__ __forceinline__ uint32_t fine_step_direct(uint32_t wf_reg, int t) const {
+        constexpr uint32_t M = 0xFFFFFFFFu;
+        if constexpr (T::f_bits == 0) {
+            return 0u;
+        } else if constexpr (T::f_bits == 1) {
+            return (__shfl_sync(M, wf_reg, t >> 3) >> (t & 7)) & 0x01010101u;
+        } else if constexpr (T::f_bits == 2) {
+            const uint32_t u = __shfl_sync(M, wf_reg, t >> 2);
+            return __funnelshift_r(u, u, (uint32_t) ((2 * (t & 3) - 2) & 31)) & 0x0C0C0C0Cu;
+        } else if constexpr (T::f_bits == 4) {
+            return (__shfl_sync(M, wf_reg, t >> 1) >> (4 * (t & 1))) & 0x0F0F0F0Fu;
+        } else {
+            const uint32_t ua = __shfl_sync(M, wf_reg, this->fa_src0 + Half * 12);
+            const uint32_t ub = __shfl_sync(M, wf_reg, this->fb_src0 + Half * 12);
+            return ((ua >> this->fa_sh) & this->fa_mask) | ((ub >> this->fb_sh) & this->fb_mask);
+        }
+    }
+
     template <int Half>
     __device__ __forceinline__ uint32_t fine_step(uint32_t wf_reg, int lane, int wf_off = 0) const {
         constexpr uint32_t M = 0xFFFFFFFFu;
@@ -307,25 +327,38 @@ struct FitqV4Lane : private FitqFine3Lane<FitqTraits<CodeIdx>::f_bits == 3>,
 
     __device__ __forceinline__ void decode_tile(const uint32_t* w, int lane, uint32_t& out0, uint32_t& out1) const {
         using T = FitqTraits<CodeIdx>;
+        // Use streaming __ldcs on weights so single-pass tile reads do not evict reused activations.
         if constexpr (T::W <= 32) {
-            const uint32_t w_reg = (T::W == 32 || lane < T::W) ? __ldg(w + lane) : 0u;
+            const uint32_t w_reg = (T::W == 32 || lane < T::W) ? __ldcs(w + lane) : 0u;
             decode_from_reg(w_reg, w_reg, lane, 0, T::wc, out0, out1);
         } else {
-            const uint32_t wc_reg = (lane < T::wc) ? __ldg(w + lane) : 0u;
-            const uint32_t wf_reg = ((T::W - T::wc == 32) || lane < (T::W - T::wc)) ? __ldg(w + T::wc + lane) : 0u;
-            decode_from_reg(wc_reg, wf_reg, lane, 0, 0, out0, out1);
+            constexpr uint32_t M = 0xFFFFFFFFu;
+            const uint32_t wc_reg = (lane < T::wc) ? __ldcs(w + lane) : 0u;
+            uint32_t wf_reg = 0u;
+            if constexpr (T::f_bits > 0) {
+                wf_reg = (lane < (T::W - T::wc)) ? __ldcs(w + T::wc + lane) : 0u;
+            }
+            uint32_t st0 = __funnelshift_l(__shfl_sync(M, wc_reg, lwi0), __shfl_sync(M, wc_reg, wi0), off0);
+            uint32_t st1 = __funnelshift_l(__shfl_sync(M, wc_reg, this->get_lwi1(lwi0)),
+                                           __shfl_sync(M, wc_reg, this->get_wi1(wi0)), this->get_off1(off0));
+            if constexpr (T::L == 24) {
+                st0 >>= 8;
+                st1 >>= 8;
+            }
+            out0 = pack_step(st0, fine_step_direct<0>(wf_reg, lane));
+            out1 = pack_step(st1, fine_step_direct<1>(wf_reg, lane + 32));
         }
     }
 
     __device__ __forceinline__ void decode_pair(const uint32_t* w_kt0, int lane, uint32_t (&a)[4]) const {
         using T = FitqTraits<CodeIdx>;
         if constexpr (T::W <= 16) {
-            const uint32_t w_both = (T::W == 16 || lane < 2 * T::W) ? __ldg(w_kt0 + lane) : 0u;
+            const uint32_t w_both = (T::W == 16 || lane < 2 * T::W) ? __ldcs(w_kt0 + lane) : 0u;
             decode_from_reg(w_both, w_both, lane, 0, T::wc, a[0], a[1]);
             decode_from_reg(w_both, w_both, lane, T::W, T::W + T::wc, a[2], a[3]);
         } else if constexpr (T::W <= 32) {
-            const uint32_t w0 = (T::W == 32 || lane < T::W) ? __ldg(w_kt0 + lane) : 0u;
-            const uint32_t w1 = (T::W == 32 || lane < T::W) ? __ldg(w_kt0 + T::W + lane) : 0u;
+            const uint32_t w0 = (T::W == 32 || lane < T::W) ? __ldcs(w_kt0 + lane) : 0u;
+            const uint32_t w1 = (T::W == 32 || lane < T::W) ? __ldcs(w_kt0 + T::W + lane) : 0u;
             decode_from_reg(w0, w0, lane, 0, T::wc, a[0], a[1]);
             decode_from_reg(w1, w1, lane, 0, T::wc, a[2], a[3]);
         } else {
@@ -374,7 +407,7 @@ __device__ __forceinline__ void decode_step_to_s8(const uint32_t* w, int t, uint
 template <int CodeIdx>
 __device__ __forceinline__ void decode_tile_s8_warp(const uint32_t* w, uint32_t* s_words, uint8_t* sm256, int lane) {
     using T = FitqTraits<CodeIdx>;
-    for (int i = lane; i < T::W; i += 32) s_words[i] = __ldg(w + i);
+    for (int i = lane; i < T::W; i += 32) s_words[i] = __ldcs(w + i);
     __syncwarp();
     for (int t = lane; t < T::n_steps; t += 32) decode_step_to_s8<CodeIdx>(s_words, t, sm256);
     __syncwarp();

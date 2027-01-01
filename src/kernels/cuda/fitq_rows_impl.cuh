@@ -139,7 +139,7 @@ __device__ __forceinline__ void fitq_band_ksplit_cta(const uint32_t* w_band, con
                 uint32_t wr[4];
 #pragma unroll
                 for (int i = 0; i < 4; ++i)
-                    wr[i] = (T::W == 32 || lane < T::W) ? __ldg(wb + (h * 4 + i) * T::W) : 0u;
+                    wr[i] = (T::W == 32 || lane < T::W) ? __ldcs(wb + (h * 4 + i) * T::W) : 0u;
 #pragma unroll
                 for (int q = 0; q < 2; ++q) {
                     const int p = h * 2 + q;
