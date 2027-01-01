@@ -877,7 +877,19 @@ model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique
         const bool allow_owned =
             drafter_card_ != head_card() &&
             can_fit_vhead(drafter_card_, (uint64_t) pb + (uint64_t) wsb, plain8_head);
-        d->attach_vhead_proxy(allow_owned);
+        bool allow_markov_q4 = false;
+        if (drafter_card_ >= 0 && drafter_card_ < cards()) {
+            core::OnDevice here(card_device(drafter_card_));
+            uint64_t free_b = 0, total_b = 0;
+            std::string why;
+            if (core::device_memory(-1, free_b, total_b, why)) {
+                const core::ExpertTier* t = shared_tier_[(size_t) drafter_card_].tier.get();
+                const uint64_t free_floor = t ? t->free_floor() : ((uint64_t) tiers_.vram_reserve_mib << 20);
+                const uint64_t q4b = dspark_markov_w2_q4_bytes(pack_.geo.n_vocab);
+                allow_markov_q4 = free_b >= free_floor + q4b;
+            }
+        }
+        d->attach_vhead_proxy(allow_owned, allow_markov_q4);
     }
     return {};
 }

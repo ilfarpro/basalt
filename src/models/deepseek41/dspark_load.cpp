@@ -48,6 +48,7 @@ DsparkDrafter::Impl::~Impl() {
     for (void* p : allocs) cudaFree(p);
     if (owned_vproxy) cudaFree(owned_vproxy);
     if (vhead_ws) cudaFree(vhead_ws);
+    if (w2_q4) cudaFree(w2_q4);
     if (h_w1) cudaFreeHost(h_w1);
     if (h_feat) cudaFreeHost(h_feat);
     if (h_pos) cudaFreeHost(h_pos);
@@ -447,7 +448,6 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
          alloc(&moe_gws, dspark_moe_group_workspace_bytes()) &&
          (!any_fitq_exps || alloc(&moe_fitq_scr, kernels::fitq_expert_scratch_bytes((int64_t) cap_rows * kUsed, kN, kFF))) &&
          alloc(&markov_ws, dspark_markov_workspace_bytes()) &&
-         alloc(&w2_q4, dspark_markov_w2_q4_bytes((int) V)) &&
          alloc(&sample_ws, (size_t) batch_cap * dspark_sample_workspace_bytes()) &&
          buf(d_draw_meta, (size_t) batch_cap) && buf(d_q_ids, (size_t) cap_rows * kDsparkQMax) &&
          buf(d_q_p, (size_t) cap_rows * kDsparkQMax) && buf(ids, (size_t) cap_rows * kUsed) &&

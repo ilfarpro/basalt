@@ -53,13 +53,24 @@ std::unique_ptr<DsparkDrafter> DsparkDrafter::create(const DsModel& main, int de
 
 int DsparkDrafter::feature_floats() const { return kN * (int) p_->target_layers.size(); }
 
-void DsparkDrafter::attach_vhead_proxy(bool allow_owned) {
+void DsparkDrafter::attach_vhead_proxy(bool allow_owned, bool allow_markov_q4) {
     Impl& d = *p_;
     core::OnDevice g(d.device);
-    if (d.w2 && d.w2_q4 && !d.w2_q4_ready) {
-        dspark_markov_build_w2_q4(d.w2, d.main.geo().n_vocab, d.w2_q4, nullptr);
-        if (cudaDeviceSynchronize() == cudaSuccess) d.w2_q4_ready = true;
-        else cudaGetLastError();
+    if (allow_markov_q4 && d.w2 && !d.w2_q4) {
+        const size_t q4b = dspark_markov_w2_q4_bytes(d.main.geo().n_vocab);
+        if (q4b > 0 && cudaMalloc(&d.w2_q4, q4b) == cudaSuccess) {
+            dspark_markov_build_w2_q4(d.w2, d.main.geo().n_vocab, d.w2_q4, nullptr);
+            if (cudaDeviceSynchronize() == cudaSuccess) {
+                basalt::log::info("basalt deepseek41", "dspark markov_w2 q4 screen: %.1f MiB on GPU %d",
+                                  (double) q4b / (1024.0 * 1024.0), d.device);
+            } else {
+                cudaFree(d.w2_q4);
+                d.w2_q4 = nullptr;
+                cudaGetLastError();
+            }
+        } else {
+            cudaGetLastError();
+        }
     }
     if (d.head_on_main && d.main.vhead_plain8()) {
         // Invariant: d.head.p IS main's in-place packed output.weight regardless of workspace allocation.
